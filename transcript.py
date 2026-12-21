@@ -1,0 +1,1425 @@
+#!/usr/bin/env python3
+"""Omarchy Transcript Python backend.
+
+Reads one JSON request object from stdin and writes one compact JSON response
+object to stdout. Uses only the Python standard library plus system yt-dlp,
+wl-paste, and wl-copy CLIs.
+"""
+
+from __future__ import annotations
+
+import datetime
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+}
+YOUTU_BE_HOSTS = {"youtu.be", "www.youtu.be"}
+YOUTUBE_NOCOOKIE_HOSTS = {"youtube-nocookie.com", "www.youtube-nocookie.com"}
+SUBTITLE_ALLOWED_HOST_SUFFIXES = (".youtube.com", ".googlevideo.com")
+SUBTITLE_ALLOWED_HOSTS = {"youtube.com", "www.youtube.com"}
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+ENTRY_ID_RE = re.compile(r"^(?:latest|[A-Za-z0-9_-]{1,64})$")
+TRACK_ID_RE = re.compile(r"^(manual|auto|translation):([A-Za-z0-9._-]{1,32})$")
+LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+VTT_TIMING_RE = re.compile(
+    r"^(?:(?P<sh>\d{1,2}):)?(?P<sm>\d{2}):(?P<ss>\d{2})\.(?P<sms>\d{3})\s*-->\s*"
+    r"(?:(?P<eh>\d{1,2}):)?(?P<em>\d{2}):(?P<es>\d{2})\.(?P<ems>\d{3})"
+)
+VTT_TAG_RE = re.compile(r"<[^>]+>")
+
+DEFAULT_LANGUAGES = "original,en,pl"
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 500
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_URL_LENGTH = 2048
+MAX_PATH_LENGTH = 4096
+MAX_YTDLP_JSON_BYTES = 20 * 1024 * 1024
+MAX_SUBTITLE_BYTES = 10 * 1024 * 1024
+YTDLP_TIMEOUT_SECONDS = 30
+SUBTITLE_HTTP_TIMEOUT_SECONDS = 15
+CLIPBOARD_TIMEOUT_SECONDS = 5
+
+VALID_ACTIONS = {
+    "quick",
+    "tracks",
+    "fetch",
+    "history",
+    "copy",
+    "delete",
+    "clear",
+    "export",
+    "paste",
+}
+
+
+class BackendError(Exception):
+    """Structured error returned to the caller as {ok: false, error: ...}."""
+
+
+# ---------------------------------------------------------------------------
+# URL and input validation
+# ---------------------------------------------------------------------------
+
+
+def parse_youtube_video_id(raw_url: str) -> str | None:
+    """Extract and validate an 11-character YouTube video ID from a URL."""
+    if not isinstance(raw_url, str):
+        return None
+    url = raw_url.strip()
+    if not url or len(url) > MAX_URL_LENGTH:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return None
+
+    if "://" in url:
+        candidate = url
+    else:
+        # Reject explicit non-http schemes like javascript: or file:
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", url):
+            return None
+        candidate = "https://" + url
+
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except ValueError:
+        return None
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return None
+
+    path_parts = [part for part in parsed.path.split("/") if part]
+    video_id: str | None = None
+
+    if hostname in YOUTUBE_HOSTS:
+        if len(path_parts) == 1 and path_parts[0] == "watch":
+            video_id = urllib.parse.parse_qs(parsed.query).get("v", [None])[0]
+        elif len(path_parts) >= 2 and path_parts[0] in ("shorts", "live", "embed", "v"):
+            video_id = path_parts[1]
+    elif hostname in YOUTUBE_NOCOOKIE_HOSTS:
+        if len(path_parts) >= 2 and path_parts[0] == "embed":
+            video_id = path_parts[1]
+    elif hostname in YOUTU_BE_HOSTS:
+        if path_parts:
+            video_id = path_parts[0]
+    else:
+        return None
+
+    if video_id and VIDEO_ID_RE.match(video_id):
+        return video_id
+    return None
+
+
+def canonical_youtube_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def validate_languages(raw: Any) -> list[str]:
+    if raw is None:
+        raw = DEFAULT_LANGUAGES
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",")]
+    elif isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        parts = [p.strip() for p in raw]
+    else:
+        raise BackendError("Invalid languages parameter")
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not part:
+            continue
+        lower = part.lower()
+        if lower != "original" and not LANG_TOKEN_RE.match(part):
+            raise BackendError(f"Invalid language code: {part}")
+        if lower not in seen:
+            seen.add(lower)
+            result.append(part)
+        if len(result) > 20:
+            raise BackendError("Too many languages specified")
+
+    if not result:
+        return ["original", "en", "pl"]
+    return result
+
+
+def validate_bool(raw: Any, name: str, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise BackendError(f"Invalid {name} parameter")
+    return raw
+
+
+def validate_limit(raw: Any) -> int:
+    if raw is None:
+        return DEFAULT_LIMIT
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise BackendError("Invalid limit parameter")
+    if raw < 0 or raw > MAX_LIMIT:
+        raise BackendError(f"Limit must be between 0 and {MAX_LIMIT}")
+    return raw
+
+
+def validate_entry_id(raw: Any) -> str:
+    if not isinstance(raw, str) or not ENTRY_ID_RE.match(raw):
+        raise BackendError("Invalid entry id")
+    return raw
+
+
+def validate_track_id(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not TRACK_ID_RE.match(raw):
+        raise BackendError("Invalid track id")
+    return raw
+
+
+def validate_export_path(raw: Any) -> Path:
+    if not isinstance(raw, str):
+        raise BackendError("Invalid export path")
+    if not raw or not raw.strip() or len(raw) > MAX_PATH_LENGTH:
+        raise BackendError("Invalid export path")
+    if "\x00" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise BackendError("Invalid characters in export path")
+    if raw.endswith("/") or raw.endswith(os.sep):
+        raise BackendError("Export path must be a file, not a directory")
+
+    expanded = os.path.expanduser(raw)
+    name = os.path.basename(expanded)
+    if not name or name in (".", ".."):
+        raise BackendError("Invalid export filename")
+
+    path = Path(expanded)
+    if path.exists() and path.is_dir():
+        raise BackendError("Export path is a directory")
+    parent = path.parent
+    if not parent.exists() or not parent.is_dir():
+        raise BackendError("Export directory does not exist")
+    return path
+
+
+def sanitize_single_line(text: Any, fallback: str = "") -> str:
+    if not isinstance(text, str):
+        return fallback
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or fallback
+
+
+# ---------------------------------------------------------------------------
+# Clipboard (wl-paste / wl-copy)
+# ---------------------------------------------------------------------------
+
+
+class Clipboard:
+    def __init__(self, timeout: int = CLIPBOARD_TIMEOUT_SECONDS) -> None:
+        self.timeout = timeout
+
+    def read_text(self, allow_empty_error: bool = True) -> str:
+        try:
+            proc = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError("wl-paste is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BackendError("Clipboard read timed out") from exc
+
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip().lower()
+            if allow_empty_error and (
+                not stderr
+                or "nothing is copied" in stderr
+                or "no selection" in stderr
+                or "selection" in stderr
+            ):
+                return ""
+            raise BackendError(f"Failed to read clipboard: {stderr or 'unknown error'}")
+
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    def write_text(self, text: str) -> None:
+        # Must NOT capture stdout/stderr: wl-copy forks a background daemon that
+        # keeps inherited pipes open, which would hang subprocess.run.
+        try:
+            proc = subprocess.run(
+                ["wl-copy"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=self.timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError("wl-copy is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BackendError("Clipboard write timed out") from exc
+
+        if proc.returncode != 0:
+            raise BackendError("Failed to write to clipboard")
+
+
+# ---------------------------------------------------------------------------
+# Private XDG Storage
+# ---------------------------------------------------------------------------
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    parent = path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_export_bytes(path: Path, data: bytes, overwrite: bool) -> None:
+    if not overwrite and os.path.lexists(path):
+        raise BackendError("exists")
+
+    parent = path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=".omarchy-export-", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if overwrite:
+            os.replace(tmp_path, path)
+            return
+
+        # Atomic no-overwrite placement via hardlink; fallback to O_EXCL if FS lacks hardlinks
+        try:
+            os.link(tmp_path, path)
+            tmp_path.unlink(missing_ok=True)
+        except FileExistsError as exc:
+            raise BackendError("exists") from exc
+        except OSError:
+            if os.path.lexists(path):
+                raise BackendError("exists")
+            try:
+                out_fd = os.open(
+                    str(path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o644,
+                )
+            except FileExistsError as exc:
+                raise BackendError("exists") from exc
+            try:
+                with os.fdopen(out_fd, "wb") as out_handle:
+                    out_handle.write(data)
+                    out_handle.flush()
+                    os.fsync(out_handle.fileno())
+            except BaseException:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            finally:
+                tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+class Storage:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        runtime_dir: Path | None = None,
+        config_dir: Path | None = None,
+    ) -> None:
+        if data_dir is None:
+            xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+            data_dir = Path(xdg_data) / "omarchy-transcript"
+        if config_dir is None:
+            xdg_config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+            config_dir = Path(xdg_config) / "omarchy-transcript"
+        if runtime_dir is None:
+            xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+            if xdg_runtime and Path(xdg_runtime).is_dir():
+                runtime_dir = Path(xdg_runtime) / "omarchy-transcript"
+            else:
+                runtime_dir = data_dir / "runtime"
+
+        self.data_dir = data_dir
+        self.entries_dir = data_dir / "entries"
+        self.index_path = data_dir / "index.json"
+        self.runtime_dir = runtime_dir
+        self.latest_path = runtime_dir / "latest.json"
+        self.config_dir = config_dir
+
+    def find_cookies_file(self) -> Path | None:
+        env_path = os.environ.get("OMARCHY_TRANSCRIPT_COOKIES")
+        candidates: list[Path] = []
+        if env_path:
+            candidates.append(Path(env_path))
+        candidates.append(self.config_dir / "cookies.txt")
+        xdg_config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        candidates.append(Path(xdg_config) / "omarchy" / "transcript" / "cookies.txt")
+        candidates.append(self.data_dir / "cookies.txt")
+        for candidate in candidates:
+            try:
+                st = candidate.stat()
+                if stat.S_ISREG(st.st_mode):
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    def _load_index(self) -> list[dict[str, Any]]:
+        if not self.index_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and ENTRY_ID_RE.match(item["id"]):
+                if item["id"] != "latest":
+                    items.append(item)
+        return items
+
+    def _save_index(self, items: list[dict[str, Any]]) -> None:
+        _ensure_private_dir(self.data_dir)
+        payload = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _atomic_write_bytes(self.index_path, payload, mode=0o600)
+
+    def _entry_path(self, entry_id: str) -> Path:
+        if entry_id == "latest":
+            return self.latest_path
+        return self.entries_dir / f"{entry_id}.json"
+
+    def save_latest(self, record: dict[str, Any]) -> None:
+        _ensure_private_dir(self.runtime_dir)
+        payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _atomic_write_bytes(self.latest_path, payload, mode=0o600)
+
+    def save_result(self, record: dict[str, Any], limit: int) -> str:
+        """Save latest result to private runtime file, and to history if limit > 0."""
+        self.save_latest(record)
+        if limit <= 0:
+            return "latest"
+
+        _ensure_private_dir(self.data_dir)
+        _ensure_private_dir(self.entries_dir)
+
+        entry_id = record["id"]
+        entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _atomic_write_bytes(self._entry_path(entry_id), entry_payload, mode=0o600)
+
+        index = self._load_index()
+        summary = {
+            "id": entry_id,
+            "title": record["title"],
+            "channel": record["channel"],
+            "language": record["language"],
+            "date": record["date"],
+        }
+        index = [item for item in index if item.get("id") != entry_id]
+        index.insert(0, summary)
+
+        evicted = index[limit:]
+        index = index[:limit]
+        self._save_index(index)
+
+        for old in evicted:
+            old_id = old.get("id")
+            if isinstance(old_id, str) and old_id != "latest" and ENTRY_ID_RE.match(old_id):
+                try:
+                    self._entry_path(old_id).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        return entry_id
+
+    def list_history(self, limit: int) -> list[dict[str, str]]:
+        if limit <= 0:
+            return []
+        items = self._load_index()[:limit]
+        return [
+            {
+                "id": str(item.get("id", "")),
+                "title": str(item.get("title", "")),
+                "channel": str(item.get("channel", "")),
+                "language": str(item.get("language", "")),
+                "date": str(item.get("date", "")),
+            }
+            for item in items
+        ]
+
+    def load_entry(self, entry_id: str) -> dict[str, Any]:
+        path = self._entry_path(entry_id)
+        if not path.is_file():
+            raise BackendError("Transcript entry not found")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BackendError("Failed to read stored transcript") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
+            raise BackendError("Stored transcript is corrupted")
+        return data
+
+    @staticmethod
+    def _is_owned_entry_file(path: Path) -> bool:
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        return (
+            path.suffix == ".json"
+            and path.stem != "latest"
+            and bool(ENTRY_ID_RE.match(path.stem))
+        )
+
+    @staticmethod
+    def _unlink_file(path: Path, label: str) -> bool:
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise BackendError(f"Failed to remove {label}") from exc
+
+    def _latest_matches_id(self, entry_id: str) -> bool:
+        try:
+            st = self.latest_path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            data = json.loads(self.latest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(data, dict) and data.get("id") == entry_id
+
+    def delete_entry(self, entry_id: str) -> bool:
+        if entry_id == "latest":
+            try:
+                st = self.latest_path.lstat()
+            except FileNotFoundError as exc:
+                raise BackendError("Transcript entry not found") from exc
+            except OSError as exc:
+                raise BackendError("Failed to access latest transcript") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise BackendError("Transcript entry not found")
+            self._unlink_file(self.latest_path, "latest transcript")
+            return True
+
+        index = self._load_index()
+        new_index = [item for item in index if item.get("id") != entry_id]
+        entry_path = self._entry_path(entry_id)
+        existed = len(new_index) != len(index) or os.path.lexists(entry_path)
+        if not existed:
+            raise BackendError("Transcript entry not found")
+
+        if os.path.lexists(entry_path):
+            self._unlink_file(entry_path, "transcript entry")
+        if self.index_path.exists() or new_index:
+            try:
+                self._save_index(new_index)
+            except OSError as exc:
+                raise BackendError("Failed to update history index") from exc
+
+        latest_removed = False
+        if self._latest_matches_id(entry_id):
+            self._unlink_file(self.latest_path, "latest transcript")
+            latest_removed = True
+        return latest_removed
+
+    def clear_history(self) -> None:
+        if self.entries_dir.is_dir():
+            try:
+                children = list(self.entries_dir.iterdir())
+            except OSError as exc:
+                raise BackendError("Failed to list history directory") from exc
+            for child in children:
+                if self._is_owned_entry_file(child):
+                    self._unlink_file(child, "transcript entry")
+
+        if self.index_path.exists():
+            try:
+                self._save_index([])
+            except OSError as exc:
+                raise BackendError("Failed to clear history index") from exc
+
+        try:
+            st = self.latest_path.lstat()
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise BackendError("Failed to access latest transcript") from exc
+        if st is not None and stat.S_ISREG(st.st_mode):
+            self._unlink_file(self.latest_path, "latest transcript")
+
+
+# ---------------------------------------------------------------------------
+# Subtitle track analysis & selection
+# ---------------------------------------------------------------------------
+
+
+def get_original_language(info: dict[str, Any]) -> str | None:
+    """Return video's original language code if known, else None."""
+    lang = info.get("language")
+    if isinstance(lang, str) and lang.strip():
+        return lang.strip()
+
+    auto_caps = info.get("automatic_captions")
+    if isinstance(auto_caps, dict):
+        for key in auto_caps:
+            if isinstance(key, str) and key.endswith("-orig"):
+                base = key[: -len("-orig")].strip()
+                if base:
+                    return base
+    return None
+
+
+def _base_lang(lang: str) -> str:
+    return lang.split("-")[0].lower()
+
+
+def _format_is_translation(formats: list[dict[str, Any]]) -> bool:
+    for fmt in formats:
+        url = fmt.get("url")
+        if isinstance(url, str):
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                if "tlang" in qs:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _pick_format(formats: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not isinstance(formats, list):
+        return None
+    for preferred_ext in ("json3", "vtt"):
+        for fmt in formats:
+            if isinstance(fmt, dict) and fmt.get("ext") == preferred_ext and isinstance(fmt.get("url"), str):
+                return fmt
+    return None
+
+
+def _lang_matches_original(lang_code: str, original_language: str | None) -> bool:
+    if not original_language:
+        return False
+    lang_lower = lang_code.lower()
+    orig_lower = original_language.lower()
+    if lang_lower == orig_lower:
+        return True
+    if "-" not in orig_lower:
+        return _base_lang(lang_lower) == orig_lower
+    return lang_lower == _base_lang(orig_lower)
+
+
+def extract_tracks(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build normalized list of available subtitle tracks from yt-dlp info JSON."""
+    original_language = get_original_language(info)
+    tracks: list[dict[str, Any]] = []
+
+    subtitles = info.get("subtitles")
+    if isinstance(subtitles, dict):
+        for raw_key, formats in subtitles.items():
+            if not isinstance(raw_key, str) or not isinstance(formats, list):
+                continue
+            fmt = _pick_format(formats)
+            if not fmt:
+                continue
+            lang = raw_key.strip()
+            name = sanitize_single_line(fmt.get("name"), "")
+            is_orig = bool(original_language and _lang_matches_original(lang, original_language))
+            tracks.append(
+                {
+                    "id": f"manual:{raw_key}",
+                    "raw_key": raw_key,
+                    "lang": lang,
+                    "kind": "manual",
+                    "is_original": is_orig,
+                    "name": name,
+                    "ext": fmt["ext"],
+                    "url": fmt["url"],
+                    "label": _format_track_label(lang, name, "manual", is_orig),
+                }
+            )
+
+    auto_caps = info.get("automatic_captions")
+    if isinstance(auto_caps, dict):
+        orig_bases = {
+            key[: -len("-orig")].lower()
+            for key in auto_caps
+            if isinstance(key, str) and key.endswith("-orig")
+        }
+        for raw_key, formats in auto_caps.items():
+            if not isinstance(raw_key, str) or not isinstance(formats, list):
+                continue
+            fmt = _pick_format(formats)
+            if not fmt:
+                continue
+
+            is_orig_key = raw_key.endswith("-orig")
+            lang = raw_key[: -len("-orig")] if is_orig_key else raw_key
+            lang = lang.strip()
+            has_tlang = _format_is_translation(formats)
+
+            if has_tlang:
+                kind = "translation"
+                is_orig = False
+            elif is_orig_key:
+                kind = "auto"
+                is_orig = True
+            elif original_language:
+                if _lang_matches_original(lang, original_language):
+                    # Skip duplicate non-orig auto key when -orig exists for exact same lang
+                    if lang.lower() in orig_bases:
+                        continue
+                    kind = "auto"
+                    is_orig = True
+                else:
+                    kind = "translation"
+                    is_orig = False
+            else:
+                # Unknown original language: never mark as certain original
+                kind = "auto"
+                is_orig = False
+
+            name = sanitize_single_line(fmt.get("name"), "")
+            tracks.append(
+                {
+                    "id": f"{kind}:{raw_key}",
+                    "raw_key": raw_key,
+                    "lang": lang,
+                    "kind": kind,
+                    "is_original": is_orig,
+                    "name": name,
+                    "ext": fmt["ext"],
+                    "url": fmt["url"],
+                    "label": _format_track_label(lang, name, kind, is_orig),
+                }
+            )
+
+    return sort_tracks(tracks)
+
+
+def _format_track_label(lang: str, name: str, kind: str, is_original: bool) -> str:
+    if kind == "manual":
+        kind_text = "Manual (original)" if is_original else "Manual"
+    elif kind == "auto":
+        kind_text = "Auto (original)" if is_original else "Auto"
+    else:
+        kind_text = "YouTube translation"
+
+    if name and name.lower() != lang.lower():
+        return f"{lang} · {name} — {kind_text}"
+    return f"{lang} — {kind_text}"
+
+
+def sort_tracks(tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def sort_key(track: dict[str, Any]) -> tuple[int, int, str]:
+        kind = track["kind"]
+        is_orig = track["is_original"]
+        if kind == "manual" and is_orig:
+            group = 0
+        elif kind == "auto" and is_orig:
+            group = 1
+        elif kind == "manual":
+            group = 2
+        elif kind == "auto":
+            group = 3
+        else:
+            group = 4
+        orig_suffix_rank = 0 if track["raw_key"].endswith("-orig") else 1
+        return (group, orig_suffix_rank, track["lang"].lower())
+
+    return sorted(tracks, key=sort_key)
+
+
+def _match_track_for_language(
+    tracks: list[dict[str, Any]],
+    target_lang: str,
+    kind: str,
+    original_language: str | None = None,
+) -> dict[str, Any] | None:
+    """Match a track of a specific kind for target_lang, distinguishing regional variants."""
+    candidates = [t for t in tracks if t["kind"] == kind]
+    if not candidates:
+        return None
+
+    target_lower = target_lang.lower()
+    target_base = _base_lang(target_lang)
+    has_region = "-" in target_lang
+
+    # 1. Exact case-insensitive match (prefer -orig key if multiple)
+    exact = [t for t in candidates if t["lang"].lower() == target_lower]
+    if exact:
+        exact.sort(key=lambda t: (0 if t["raw_key"].endswith("-orig") else 1, t["raw_key"]))
+        return exact[0]
+
+    # 2. If target has region (e.g. en-US), check base language (en) next
+    if has_region:
+        base_exact = [t for t in candidates if t["lang"].lower() == target_base]
+        if base_exact:
+            base_exact.sort(key=lambda t: (0 if t["raw_key"].endswith("-orig") else 1, t["raw_key"]))
+            return base_exact[0]
+
+    # 3. Other regional variants of the same base language
+    variants = [t for t in candidates if _base_lang(t["lang"]) == target_base]
+    if variants:
+        orig_lower = original_language.lower() if original_language else ""
+        variants.sort(
+            key=lambda t: (
+                0 if (orig_lower and t["lang"].lower() == orig_lower) else 1,
+                0 if t["raw_key"].endswith("-orig") else 1,
+                t["lang"].lower(),
+            )
+        )
+        return variants[0]
+
+    return None
+
+
+def select_track(
+    info: dict[str, Any],
+    tracks: list[dict[str, Any]],
+    languages: list[str],
+    allow_translations: bool,
+    explicit_track_id: str | None = None,
+) -> dict[str, Any]:
+    if not tracks:
+        raise BackendError("No subtitles available for this video")
+
+    if explicit_track_id:
+        for track in tracks:
+            if track["id"] == explicit_track_id:
+                return track
+        raise BackendError(f"Requested subtitle track not found: {explicit_track_id}")
+
+    original_language = get_original_language(info)
+    resolved_languages: list[str] = []
+    seen: set[str] = set()
+    for token in languages:
+        if token.lower() == "original":
+            if not original_language:
+                continue
+            lang = original_language
+        else:
+            lang = token
+        if lang.lower() not in seen:
+            seen.add(lang.lower())
+            resolved_languages.append(lang)
+
+    # Pass 1: manual then auto for each requested language
+    for lang in resolved_languages:
+        for kind in ("manual", "auto"):
+            match = _match_track_for_language(tracks, lang, kind, original_language)
+            if match:
+                return match
+
+    # Pass 2: YouTube translations as last resort if enabled
+    if allow_translations:
+        for lang in resolved_languages:
+            match = _match_track_for_language(tracks, lang, "translation", original_language)
+            if match:
+                return match
+
+    raise BackendError("No matching subtitles available")
+
+
+# ---------------------------------------------------------------------------
+# Subtitle parsing and Markdown formatting
+# ---------------------------------------------------------------------------
+
+
+def parse_json3_segments(raw_bytes: bytes) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackendError("Failed to parse subtitle JSON") from exc
+
+    if not isinstance(data, dict):
+        raise BackendError("Unexpected subtitle JSON structure")
+
+    segments: list[dict[str, Any]] = []
+    for event in data.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        segs = event.get("segs")
+        if not isinstance(segs, list):
+            continue
+        pieces = [
+            seg["utf8"]
+            for seg in segs
+            if isinstance(seg, dict) and isinstance(seg.get("utf8"), str)
+        ]
+        text = re.sub(r"\s+", " ", "".join(pieces)).strip()
+        if not text:
+            continue
+        start_ms = event.get("tStartMs", 0)
+        duration_ms = event.get("dDurationMs", 0)
+        segments.append(
+            {
+                "start_ms": int(start_ms) if isinstance(start_ms, (int, float)) else 0,
+                "duration_ms": int(duration_ms) if isinstance(duration_ms, (int, float)) else 0,
+                "text": text,
+            }
+        )
+    return segments
+
+
+def _vtt_ts_to_ms(hours: str | None, minutes: str, seconds: str, millis: str) -> int:
+    h = int(hours) if hours else 0
+    return ((h * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
+
+
+def parse_vtt_segments(raw_bytes: bytes) -> list[dict[str, Any]]:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    segments: list[dict[str, Any]] = []
+    last_text = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        match = VTT_TIMING_RE.match(line)
+        if not match:
+            i += 1
+            continue
+        start_ms = _vtt_ts_to_ms(
+            match.group("sh"), match.group("sm"), match.group("ss"), match.group("sms")
+        )
+        end_ms = _vtt_ts_to_ms(
+            match.group("eh"), match.group("em"), match.group("es"), match.group("ems")
+        )
+        i += 1
+        cue_lines: list[str] = []
+        while i < len(lines) and lines[i].strip() != "":
+            cleaned = VTT_TAG_RE.sub("", lines[i])
+            cleaned = html.unescape(cleaned)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            if cleaned:
+                cue_lines.append(cleaned)
+            i += 1
+        cue_text = re.sub(r"\s+", " ", " ".join(cue_lines)).strip()
+        if cue_text and cue_text != last_text:
+            segments.append(
+                {
+                    "start_ms": start_ms,
+                    "duration_ms": max(0, end_ms - start_ms),
+                    "text": cue_text,
+                }
+            )
+            last_text = cue_text
+    return segments
+
+
+def parse_subtitle_segments(raw_bytes: bytes, ext: str) -> list[dict[str, Any]]:
+    if ext == "json3":
+        return parse_json3_segments(raw_bytes)
+    if ext == "vtt":
+        return parse_vtt_segments(raw_bytes)
+    raise BackendError(f"Unsupported subtitle format: {ext}")
+
+
+def format_duration(duration_seconds: Any) -> str:
+    if not isinstance(duration_seconds, (int, float)) or isinstance(duration_seconds, bool):
+        return "Unknown"
+    total = int(duration_seconds)
+    if total < 0:
+        return "Unknown"
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def format_captions_type(track: dict[str, Any]) -> str:
+    kind = track["kind"]
+    is_orig = bool(track.get("is_original"))
+    if kind == "manual":
+        return "Manual (original)" if is_orig else "Manual"
+    if kind == "auto":
+        return "Automatic (original)" if is_orig else "Automatic"
+    return "YouTube translation"
+
+
+def build_markdown(
+    title: str,
+    channel: str,
+    source_url: str,
+    language: str,
+    duration: str,
+    captions: str,
+    segments: list[dict[str, Any]],
+) -> str:
+    safe_title = sanitize_single_line(title, "Untitled")
+    safe_channel = sanitize_single_line(channel, "Unknown")
+    safe_source = sanitize_single_line(source_url, "")
+    safe_language = sanitize_single_line(language, "Unknown")
+    safe_duration = sanitize_single_line(duration, "Unknown")
+    safe_captions = sanitize_single_line(captions, "Unknown")
+    body = re.sub(r"\s+", " ", " ".join(seg["text"] for seg in segments)).strip()
+    if not body:
+        raise BackendError("Transcript is empty")
+
+    return (
+        f"# {safe_title}\n\n"
+        f"- Channel: {safe_channel}\n"
+        f"- Source: {safe_source}\n"
+        f"- Language: {safe_language}\n"
+        f"- Duration: {safe_duration}\n"
+        f"- Captions: {safe_captions}\n\n"
+        f"## Transcript\n\n"
+        f"{body}\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp CLI client & subtitle downloader
+# ---------------------------------------------------------------------------
+
+
+def format_ytdlp_error(stderr_text: str) -> str:
+    text = stderr_text.strip()
+    if "Sign in to confirm" in text or "confirm you’re not a bot" in text or "confirm you're not a bot" in text:
+        return "YouTube requires sign-in (place optional cookies.txt in config or data directory)"
+    if "Private video" in text:
+        return "Video is private"
+    if "Video unavailable" in text:
+        return "Video is unavailable"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith("ERROR:"):
+            return line.removeprefix("ERROR:").strip() or "yt-dlp failed"
+    return lines[0] if lines else "yt-dlp failed"
+
+
+def _is_allowed_subtitle_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in SUBTITLE_ALLOWED_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in SUBTITLE_ALLOWED_HOST_SUFFIXES)
+
+
+class YtDlpClient:
+    def __init__(
+        self,
+        storage: Storage,
+        timeout: int = YTDLP_TIMEOUT_SECONDS,
+        http_timeout: int = SUBTITLE_HTTP_TIMEOUT_SECONDS,
+    ) -> None:
+        self.storage = storage
+        self.timeout = timeout
+        self.http_timeout = http_timeout
+
+    def _base_cmd(self) -> list[str]:
+        cmd = [
+            "yt-dlp",
+            "--ignore-config",
+            "--skip-download",
+            "--no-playlist",
+            "--no-warnings",
+            "--quiet",
+            "--no-cookies-from-browser",
+        ]
+        cookies = self.storage.find_cookies_file()
+        if cookies is not None:
+            cmd.extend(["--cookies", str(cookies)])
+        return cmd
+
+    def fetch_info(self, video_id: str) -> dict[str, Any]:
+        url = canonical_youtube_url(video_id)
+        cmd = [*self._base_cmd(), "--dump-single-json", "--", url]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError("yt-dlp is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BackendError("yt-dlp timed out") from exc
+
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            raise BackendError(format_ytdlp_error(stderr))
+
+        if len(proc.stdout) > MAX_YTDLP_JSON_BYTES:
+            raise BackendError("Video metadata response is too large")
+
+        try:
+            info = json.loads(proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackendError("Failed to parse yt-dlp metadata") from exc
+
+        if not isinstance(info, dict):
+            raise BackendError("Unexpected yt-dlp metadata format")
+        return info
+
+    def download_subtitle(self, video_id: str, track: dict[str, Any]) -> tuple[bytes, str]:
+        """Download subtitle content via HTTPS URL, with yt-dlp CLI fallback."""
+        sub_url = track.get("url", "")
+        ext = track.get("ext", "json3")
+
+        if isinstance(sub_url, str) and _is_allowed_subtitle_url(sub_url):
+            try:
+                req = urllib.request.Request(
+                    sub_url,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                with urllib.request.urlopen(req, timeout=self.http_timeout) as resp:
+                    data = resp.read(MAX_SUBTITLE_BYTES + 1)
+                if len(data) > MAX_SUBTITLE_BYTES:
+                    raise BackendError("Subtitle data is too large")
+                if data:
+                    return data, ext
+            except BackendError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError):
+                # Fall back to yt-dlp CLI download below
+                pass
+
+        return self._download_subtitle_via_cli(video_id, track)
+
+    def _download_subtitle_via_cli(self, video_id: str, track: dict[str, Any]) -> tuple[bytes, str]:
+        url = canonical_youtube_url(video_id)
+        raw_key = track["raw_key"]
+        kind = track["kind"]
+        with tempfile.TemporaryDirectory(prefix="omarchy-sub-") as tmpdir:
+            os.chmod(tmpdir, 0o700)
+            out_template = os.path.join(tmpdir, "sub")
+            cmd = [*self._base_cmd()]
+            if kind == "manual":
+                cmd.append("--write-subs")
+            else:
+                cmd.append("--write-auto-subs")
+            cmd.extend(
+                [
+                    "--sub-langs",
+                    raw_key,
+                    "--sub-format",
+                    "json3/vtt",
+                    "-o",
+                    out_template,
+                    "--",
+                    url,
+                ]
+            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=self.timeout,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise BackendError("yt-dlp is not installed") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise BackendError("Subtitle download timed out") from exc
+
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace")
+                raise BackendError(format_ytdlp_error(stderr))
+
+            for preferred_ext in ("json3", "vtt"):
+                matches = sorted(Path(tmpdir).glob(f"*.{preferred_ext}"))
+                if matches:
+                    data = matches[0].read_bytes()
+                    if len(data) > MAX_SUBTITLE_BYTES:
+                        raise BackendError("Subtitle data is too large")
+                    return data, preferred_ext
+
+        raise BackendError("Failed to download subtitle file")
+
+
+# ---------------------------------------------------------------------------
+# Request dispatcher
+# ---------------------------------------------------------------------------
+
+
+def _generate_entry_id(video_id: str) -> str:
+    ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    return f"{ts}_{video_id}_{secrets.token_hex(3)}"
+
+
+def _current_date_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _perform_fetch_and_store(
+    video_id: str,
+    languages: list[str],
+    allow_translations: bool,
+    limit: int,
+    explicit_track_id: str | None,
+    initial_clipboard: str | None,
+    clipboard: Clipboard,
+    client: YtDlpClient,
+    storage: Storage,
+) -> dict[str, Any]:
+    info = client.fetch_info(video_id)
+    tracks = extract_tracks(info)
+    selected = select_track(
+        info=info,
+        tracks=tracks,
+        languages=languages,
+        allow_translations=allow_translations,
+        explicit_track_id=explicit_track_id,
+    )
+
+    raw_bytes, actual_ext = client.download_subtitle(video_id, selected)
+    segments = parse_subtitle_segments(raw_bytes, actual_ext)
+    if not segments:
+        raise BackendError("Transcript is empty")
+
+    title = sanitize_single_line(info.get("title"), "Untitled")
+    channel = sanitize_single_line(info.get("channel") or info.get("uploader"), "Unknown")
+    source_url = canonical_youtube_url(video_id)
+    duration = format_duration(info.get("duration"))
+    captions = format_captions_type(selected)
+    language = sanitize_single_line(selected["lang"], "Unknown")
+    date_str = _current_date_iso()
+
+    markdown = build_markdown(
+        title=title,
+        channel=channel,
+        source_url=source_url,
+        language=language,
+        duration=duration,
+        captions=captions,
+        segments=segments,
+    )
+
+    record = {
+        "id": _generate_entry_id(video_id),
+        "video_id": video_id,
+        "url": source_url,
+        "title": title,
+        "channel": channel,
+        "language": language,
+        "duration": duration,
+        "captions": captions,
+        "date": date_str,
+        "segments": segments,
+        "markdown": markdown,
+    }
+    saved_id = storage.save_result(record, limit=limit)
+
+    copied = False
+    if initial_clipboard is not None:
+        current_clipboard = clipboard.read_text(allow_empty_error=True)
+        if current_clipboard == initial_clipboard:
+            clipboard.write_text(markdown)
+            copied = True
+
+    return {
+        "ok": True,
+        "copied": copied,
+        "id": saved_id,
+        "title": title,
+        "channel": channel,
+        "language": language,
+        "date": date_str,
+    }
+
+
+def handle_request(
+    request: Any,
+    clipboard: Clipboard | None = None,
+    storage: Storage | None = None,
+    client: YtDlpClient | None = None,
+) -> dict[str, Any]:
+    if not isinstance(request, dict):
+        raise BackendError("Request must be a JSON object")
+
+    action = request.get("action")
+    if not isinstance(action, str) or action not in VALID_ACTIONS:
+        raise BackendError(f"Unknown action: {action!r}")
+
+    clipboard = clipboard or Clipboard()
+    storage = storage or Storage()
+    client = client or YtDlpClient(storage=storage)
+
+    if action == "paste":
+        text = clipboard.read_text(allow_empty_error=True).strip()
+        if len(text) > MAX_URL_LENGTH:
+            text = text[:MAX_URL_LENGTH]
+        return {"ok": True, "url": text}
+
+    if action == "history":
+        limit = validate_limit(request.get("limit"))
+        return {"ok": True, "items": storage.list_history(limit)}
+
+    if action == "copy":
+        entry_id = validate_entry_id(request.get("id"))
+        entry = storage.load_entry(entry_id)
+        clipboard.write_text(entry["markdown"])
+        return {"ok": True, "copied": True}
+
+    if action == "delete":
+        entry_id = validate_entry_id(request.get("id"))
+        latest_removed = storage.delete_entry(entry_id)
+        return {"ok": True, "latestRemoved": latest_removed}
+
+    if action == "clear":
+        storage.clear_history()
+        return {"ok": True}
+
+    if action == "export":
+        entry_id = validate_entry_id(request.get("id"))
+        target_path = validate_export_path(request.get("path"))
+        overwrite = validate_bool(request.get("overwrite"), "overwrite", default=False)
+        entry = storage.load_entry(entry_id)
+        _atomic_export_bytes(target_path, entry["markdown"].encode("utf-8"), overwrite=overwrite)
+        return {"ok": True, "path": str(target_path)}
+
+    if action == "tracks":
+        raw_url = request.get("url")
+        video_id = parse_youtube_video_id(raw_url) if isinstance(raw_url, str) else None
+        if not video_id:
+            raise BackendError("Invalid YouTube URL")
+        info = client.fetch_info(video_id)
+        tracks = extract_tracks(info)
+        return {
+            "ok": True,
+            "tracks": [{"id": t["id"], "label": t["label"]} for t in tracks],
+        }
+
+    if action == "quick":
+        languages = validate_languages(request.get("languages"))
+        allow_translations = validate_bool(request.get("translations"), "translations", default=False)
+        limit = validate_limit(request.get("limit"))
+
+        initial_clipboard = clipboard.read_text(allow_empty_error=True)
+        video_id = parse_youtube_video_id(initial_clipboard)
+        if not video_id:
+            raise BackendError("No valid YouTube URL in clipboard")
+
+        return _perform_fetch_and_store(
+            video_id=video_id,
+            languages=languages,
+            allow_translations=allow_translations,
+            limit=limit,
+            explicit_track_id=None,
+            initial_clipboard=initial_clipboard,
+            clipboard=clipboard,
+            client=client,
+            storage=storage,
+        )
+
+    if action == "fetch":
+        raw_url = request.get("url")
+        video_id = parse_youtube_video_id(raw_url) if isinstance(raw_url, str) else None
+        if not video_id:
+            raise BackendError("Invalid YouTube URL")
+
+        languages = validate_languages(request.get("languages"))
+        allow_translations = validate_bool(request.get("translations"), "translations", default=False)
+        limit = validate_limit(request.get("limit"))
+        explicit_track_id = validate_track_id(request.get("track"))
+
+        initial_clipboard = clipboard.read_text(allow_empty_error=True)
+        return _perform_fetch_and_store(
+            video_id=video_id,
+            languages=languages,
+            allow_translations=allow_translations,
+            limit=limit,
+            explicit_track_id=explicit_track_id,
+            initial_clipboard=initial_clipboard,
+            clipboard=clipboard,
+            client=client,
+            storage=storage,
+        )
+
+    raise BackendError(f"Unknown action: {action!r}")
+
+
+def main() -> int:
+    try:
+        raw_stdin = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        if len(raw_stdin) > MAX_REQUEST_BYTES:
+            raise BackendError("Request is too large")
+        if not raw_stdin.strip():
+            raise BackendError("Empty request")
+        try:
+            request = json.loads(raw_stdin.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackendError("Invalid JSON request") from exc
+
+        response = handle_request(request)
+    except BackendError as exc:
+        response = {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        response = {"ok": False, "error": f"Unexpected error: {type(exc).__name__}"}
+
+    sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
