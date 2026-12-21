@@ -1,9 +1,0 @@
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Transcript
-Comment=Open the Omarchy Transcript panel
-Exec=omarchy-shell io.github.minisiowo.transcript.service toggle
-Terminal=false
-Categories=Utility;
-Keywords=youtube;subtitles;captions;markdown;

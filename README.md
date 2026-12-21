@@ -55,15 +55,15 @@ omarchy plugin update io.github.minisiowo.transcript
 omarchy plugin remove io.github.minisiowo.transcript
 ```
 
-## Launcher Entries (Optional)
+## Launcher Entry (Optional)
 
-Installing a shell plugin does not automatically register desktop launcher entries. To add **Transcript** and **Transcript — Quick Copy** to your application launcher, run the included helper from the installed plugin directory:
+Installing a shell plugin does not automatically register a desktop launcher entry. To add **Transcript — Quick Copy** and its application icon to your launcher (and remove any legacy **Transcript** panel entry from earlier versions), run the included helper from the installed plugin directory:
 
 ```bash
 ~/.config/omarchy/plugins/io.github.minisiowo.transcript/launcher/install-launcher.sh
 ```
 
-To remove the launcher entries:
+To remove the launcher entry and icon:
 
 ```bash
 ~/.config/omarchy/plugins/io.github.minisiowo.transcript/launcher/install-launcher.sh --remove
