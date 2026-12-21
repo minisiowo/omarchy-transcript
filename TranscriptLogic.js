@@ -1,0 +1,161 @@
+.pragma library
+
+var MAX_RESPONSE_BYTES = 524288
+var MAX_TEXT_LENGTH = 240
+var MAX_URL_LENGTH = 2048
+var MAX_HISTORY_ITEMS = 200
+var MAX_TRACK_ITEMS = 512
+var DEFAULT_LANGUAGES = "original,en,pl"
+var DEFAULT_LIMIT = 20
+
+function clampLimit(value) {
+  var parsed = parseInt(value, 10)
+  if (isNaN(parsed)) return DEFAULT_LIMIT
+  if (parsed < 0) return 0
+  if (parsed > MAX_HISTORY_ITEMS) return MAX_HISTORY_ITEMS
+  return parsed
+}
+
+function normalizeLanguages(raw) {
+  var text = String(raw === undefined || raw === null ? "" : raw)
+  var parts = text.split(",")
+  var seen = {}
+  var out = []
+  for (var i = 0; i < parts.length; i++) {
+    var token = parts[i].trim()
+    if (token === "" || token.length > 32) continue
+    var key = token.toLowerCase()
+    if (seen[key]) continue
+    seen[key] = true
+    out.push(token)
+    if (out.length >= 12) break
+  }
+  return out.length > 0 ? out.join(",") : DEFAULT_LANGUAGES
+}
+
+function normalizedConfig(raw) {
+  var obj = (raw && typeof raw === "object") ? raw : {}
+  return {
+    version: 1,
+    languages: normalizeLanguages(obj.languages),
+    translations: obj.translations === true,
+    limit: clampLimit(obj.limit === undefined ? DEFAULT_LIMIT : obj.limit)
+  }
+}
+
+// Neutralize control characters and markup-like angle brackets for strings
+// passed to Omarchy-owned components (tooltips, notifications) whose internal
+// Text format the plugin cannot force to Text.PlainText.
+function safePlainText(raw, maxLen) {
+  var limit = maxLen || MAX_TEXT_LENGTH
+  var text = String(raw === undefined || raw === null ? "" : raw)
+  text = text.replace(/[\r\n\t]+/g, " ")
+  text = text.replace(/[\u0000-\u001F\u007F]/g, "")
+  text = text.trim()
+  if (text.length > limit) text = text.substring(0, limit - 1) + "…"
+  return text
+}
+
+function safeSinkText(raw, maxLen) {
+  return safePlainText(raw, maxLen)
+    .replace(/</g, "\u2039")
+    .replace(/>/g, "\u203A")
+}
+
+function sanitizeUrlInput(raw) {
+  var text = String(raw === undefined || raw === null ? "" : raw)
+  var firstLine = text.split(/[\r\n]+/)[0] || ""
+  firstLine = firstLine.replace(/[\u0000-\u001F\u007F]/g, "").trim()
+  if (firstLine.length > MAX_URL_LENGTH) firstLine = firstLine.substring(0, MAX_URL_LENGTH)
+  return firstLine
+}
+
+function parseJsonResponse(raw) {
+  var text = String(raw === undefined || raw === null ? "" : raw)
+  if (text.length > MAX_RESPONSE_BYTES) {
+    return { ok: false, error: "Response exceeded maximum allowed size" }
+  }
+  var trimmed = text.trim()
+  if (trimmed === "") {
+    return { ok: false, error: "Empty response from backend" }
+  }
+  try {
+    var parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== "object") {
+      return { ok: false, error: "Invalid JSON response from backend" }
+    }
+    return parsed
+  } catch (err) {
+    return { ok: false, error: "Invalid JSON response from backend" }
+  }
+}
+
+function sanitizeHistoryItems(rawItems) {
+  if (!Array.isArray(rawItems)) return []
+  var out = []
+  var count = Math.min(rawItems.length, MAX_HISTORY_ITEMS)
+  for (var i = 0; i < count; i++) {
+    var item = rawItems[i]
+    if (!item || typeof item !== "object") continue
+    var id = safePlainText(item.id, 128)
+    if (id === "") continue
+    out.push({
+      id: id,
+      title: safePlainText(item.title, 180),
+      channel: safePlainText(item.channel, 100),
+      language: safePlainText(item.language, 40),
+      date: safePlainText(item.date, 64)
+    })
+  }
+  return out
+}
+
+function sanitizeTracks(rawTracks) {
+  if (!Array.isArray(rawTracks)) return []
+  var out = []
+  var count = Math.min(rawTracks.length, MAX_TRACK_ITEMS)
+  for (var i = 0; i < count; i++) {
+    var track = rawTracks[i]
+    if (!track || typeof track !== "object") continue
+    var id = safePlainText(track.id, 128)
+    var label = safePlainText(track.label, 140)
+    if (id === "") continue
+    out.push({
+      id: id,
+      label: label !== "" ? label : id
+    })
+  }
+  return out
+}
+
+function suggestedExportFilename(title) {
+  var base = safePlainText(title, 80)
+  base = base.replace(/[\/\\:*?"<>|]/g, " ")
+  base = base.replace(/\s+/g, " ").trim()
+  base = base.replace(/^[\s.]+/, "").trim()
+  if (base === "") base = "transcript"
+  if (!/\.md$/i.test(base)) base += ".md"
+  return base
+}
+
+function formatHistoryDate(rawDate, locale) {
+  var text = safePlainText(rawDate, 64)
+  if (text === "") return ""
+  var parsed = new Date(text)
+  if (!isNaN(parsed.getTime())) {
+    try {
+      return parsed.toLocaleString(locale, "d MMM yyyy, HH:mm")
+    } catch (e) {
+      return text
+    }
+  }
+  return text
+}
+
+function scriptPathFromUrl(resolvedUrl) {
+  var url = String(resolvedUrl || "")
+  if (url.indexOf("file://") === 0) {
+    return decodeURIComponent(url.substring(7))
+  }
+  return url
+}

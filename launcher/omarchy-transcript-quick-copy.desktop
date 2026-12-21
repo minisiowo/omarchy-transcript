@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Transcript — Quick Copy
+Comment=Fetch and copy a YouTube transcript from the clipboard
+Exec=omarchy-shell io.github.minisiowo.transcript.service quick
+Terminal=false
+Categories=Utility;
+Keywords=youtube;transcript;subtitles;captions;quick;copy;clipboard;

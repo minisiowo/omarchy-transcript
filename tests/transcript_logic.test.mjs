@@ -1,0 +1,113 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const logicPath = path.resolve(__dirname, "..", "TranscriptLogic.js")
+
+function loadLogic() {
+  const raw = fs.readFileSync(logicPath, "utf8")
+  const source = raw.replace(/^\s*\.pragma\s+library\s*\r?\n/, "")
+  const exportsList = [
+    "MAX_RESPONSE_BYTES",
+    "MAX_TEXT_LENGTH",
+    "MAX_URL_LENGTH",
+    "MAX_HISTORY_ITEMS",
+    "MAX_TRACK_ITEMS",
+    "DEFAULT_LANGUAGES",
+    "DEFAULT_LIMIT",
+    "clampLimit",
+    "normalizeLanguages",
+    "normalizedConfig",
+    "safePlainText",
+    "safeSinkText",
+    "sanitizeUrlInput",
+    "parseJsonResponse",
+    "sanitizeHistoryItems",
+    "sanitizeTracks",
+    "suggestedExportFilename",
+    "formatHistoryDate",
+    "scriptPathFromUrl"
+  ]
+  const factory = new Function(`${source}\nreturn { ${exportsList.join(", ")} };`)
+  return factory()
+}
+
+const Logic = loadLogic()
+
+test("safeSinkText neutralizes markup, strips control chars, and bounds length", () => {
+  const payload = '<img src="https://example.invalid/tracker">\n<b>Hello</b>\t\u0007'
+  const out = Logic.safeSinkText(payload)
+  assert.ok(!out.includes("<"), "should not contain raw <")
+  assert.ok(!out.includes(">"), "should not contain raw >")
+  assert.ok(!/[\r\n\t\u0000-\u001F\u007F]/.test(out), "should strip control characters")
+  assert.equal(out, "\u2039img src=\"https://example.invalid/tracker\"\u203A \u2039b\u203AHello\u2039/b\u203A")
+
+  const longInput = "a".repeat(300)
+  const bounded = Logic.safeSinkText(longInput, 40)
+  assert.equal(bounded.length, 40)
+  assert.ok(bounded.endsWith("…"))
+})
+
+test("sanitizeTracks preserves tracks beyond 120 and caps at 512", () => {
+  const rawTracks = Array.from({ length: 600 }, (_, i) => ({
+    id: `tr-${i}`,
+    label: `Track ${i}`
+  }))
+  const sanitized = Logic.sanitizeTracks(rawTracks)
+  assert.equal(sanitized.length, 512)
+  assert.equal(sanitized[120].id, "tr-120")
+  assert.equal(sanitized[250].id, "tr-250")
+  assert.equal(sanitized[511].id, "tr-511")
+})
+
+test("sanitizeTracks skips invalid entries and falls back to id when label missing", () => {
+  const sanitized = Logic.sanitizeTracks([
+    null,
+    { id: "", label: "No ID" },
+    { id: "en-orig", label: "" },
+    { id: "pl-auto", label: "Polish (auto)" }
+  ])
+  assert.deepEqual(sanitized, [
+    { id: "en-orig", label: "en-orig" },
+    { id: "pl-auto", label: "Polish (auto)" }
+  ])
+})
+
+test("suggestedExportFilename sanitizes unsafe characters, leading dots, and adds .md", () => {
+  assert.equal(Logic.suggestedExportFilename("My Video: Part 1/2?"), "My Video Part 1 2.md")
+  assert.equal(Logic.suggestedExportFilename("../../../etc/passwd"), "etc passwd.md")
+  assert.equal(Logic.suggestedExportFilename("   ...   "), "transcript.md")
+  assert.equal(Logic.suggestedExportFilename("notes.md"), "notes.md")
+  assert.equal(Logic.suggestedExportFilename("NOTES.MD"), "NOTES.MD")
+  assert.equal(Logic.suggestedExportFilename(""), "transcript.md")
+  assert.equal(Logic.suggestedExportFilename("<b>Title</b>"), "b Title b.md")
+})
+
+test("parseJsonResponse enforces MAX_RESPONSE_BYTES and validates JSON objects", () => {
+  assert.deepEqual(Logic.parseJsonResponse('{"ok":true,"copied":true}'), { ok: true, copied: true })
+  assert.equal(Logic.parseJsonResponse("").ok, false)
+  assert.equal(Logic.parseJsonResponse("not json").ok, false)
+  assert.equal(Logic.parseJsonResponse("123").ok, false)
+  assert.equal(Logic.parseJsonResponse("null").ok, false)
+
+  const oversized = '{"ok":true,"pad":"' + "x".repeat(Logic.MAX_RESPONSE_BYTES + 10) + '"}'
+  const res = Logic.parseJsonResponse(oversized)
+  assert.equal(res.ok, false)
+  assert.match(res.error, /maximum allowed size/i)
+})
+
+test("normalizeLanguages, clampLimit, and sanitizeUrlInput enforce bounds", () => {
+  assert.equal(Logic.normalizeLanguages(" original , EN , en , pl , "), "original,EN,pl")
+  assert.equal(Logic.normalizeLanguages(""), "original,en,pl")
+  assert.equal(Logic.clampLimit(-5), 0)
+  assert.equal(Logic.clampLimit(0), 0)
+  assert.equal(Logic.clampLimit(999), 200)
+  assert.equal(Logic.clampLimit("abc"), 20)
+  assert.equal(
+    Logic.sanitizeUrlInput("  https://youtu.be/abc123\nsecond line  "),
+    "https://youtu.be/abc123"
+  )
+})

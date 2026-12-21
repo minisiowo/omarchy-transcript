@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.minisiowo.transcript",
+  "name": "Transcript",
+  "version": "1.0.0",
+  "author": "Dominik Mikolajczyk",
+  "license": "MIT",
+  "description": "Copy YouTube transcripts as clean Markdown from the bar, keyboard shortcuts, or launcher.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "activation": "on-demand",
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Transcript",
+    "description": "Quick-copy YouTube transcripts on left click and open the transcript panel on right click.",
+    "category": "Tools",
+    "aliases": [
+      "transcript",
+      "youtube",
+      "subtitles",
+      "captions"
+    ],
+    "defaultSection": "right",
+    "allowMultiple": false,
+    "defaults": {
+      "icon": "󰨗",
+      "languages": "original,en,pl",
+      "translations": false,
+      "historyLimit": 20
+    },
+    "schema": [
+      {
+        "key": "icon",
+        "type": "string",
+        "label": "Bar icon",
+        "defaultValue": "󰨗",
+        "description": "Nerd Font glyph or text displayed on the bar."
+      },
+      {
+        "key": "languages",
+        "type": "string",
+        "label": "Preferred languages",
+        "defaultValue": "original,en,pl",
+        "description": "Comma-separated language preference order for Quick Copy (e.g. original,en,pl)."
+      },
+      {
+        "key": "translations",
+        "type": "boolean",
+        "label": "Allow YouTube translations",
+        "defaultValue": false,
+        "description": "Use YouTube auto-translated tracks as a last-resort fallback in Quick Copy."
+      },
+      {
+        "key": "historyLimit",
+        "type": "number",
+        "label": "History limit",
+        "defaultValue": 20,
+        "min": 0,
+        "max": 200,
+        "description": "Maximum transcripts kept locally (0 disables saving history)."
+      }
+    ]
+  }
+}

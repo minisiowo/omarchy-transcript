@@ -1,0 +1,971 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "TranscriptLogic.js" as Logic
+
+KeyboardPanel {
+  id: root
+
+  property var service: null
+  property string iconGlyph: "󰨗"
+
+  signal requestClose()
+
+  readonly property color panelForeground: bar ? bar.foreground : Commons.Color.popups.text
+  readonly property color panelDim: Qt.darker(panelForeground, 1.45)
+  readonly property color panelAccent: Commons.Color.accent
+  readonly property color panelUrgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property string panelFont: bar ? bar.fontFamily : Style.font.family
+  readonly property var formatLocale: Qt.locale(Commons.I18n.formatLocale)
+
+  property string selectedTrackId: ""
+  property bool settingsExpanded: false
+  property bool exportOpen: false
+  property string exportTargetId: ""
+  property string exportTargetTitle: ""
+
+  // ConfirmDialog state ("overwrite" | "clear" | "")
+  property string confirmMode: ""
+  property string confirmItemId: ""
+  property string confirmPath: ""
+
+  focusTarget: keyCatcher
+  contentWidth: root.fittedContentWidth(Style.space(450))
+  contentHeight: root.fittedContentHeight(contentColumn.implicitHeight, Style.space(620))
+
+  readonly property var trackDropdownOptions: {
+    var opts = [{ value: "", label: strings.t("tracks.auto") }]
+    var list = root.service ? root.service.tracks : []
+    for (var i = 0; i < list.length; i++) {
+      opts.push({ value: list[i].id, label: list[i].label })
+    }
+    return opts
+  }
+
+  readonly property string heroMetaText: {
+    if (!root.service) return strings.t("hero.meta.idle")
+    var k = root.service.statusKind
+    if (k === "busy") return strings.t("hero.meta.busy")
+    if (k === "success") return strings.t("hero.meta.success")
+    if (k === "manualCopy") return strings.t("hero.meta.manualCopy")
+    if (k === "canceled") return strings.t("hero.meta.canceled")
+    if (k === "error") return strings.t("hero.meta.error")
+    return strings.t("hero.meta.idle")
+  }
+
+  function _syncSettingsFields() {
+    if (!root.service) return
+    languagesField.text = root.service.languages
+    translationsSwitch.checked = root.service.translations
+    limitField.text = String(root.service.historyLimit)
+  }
+
+  function _openExport(itemId, title) {
+    root.exportTargetId = itemId
+    root.exportTargetTitle = Logic.safePlainText(title, 140)
+    var homeDir = Quickshell.env("HOME") || ""
+    var fileName = Logic.suggestedExportFilename(title)
+    exportPathField.text = (homeDir !== "" ? homeDir + "/Downloads/" : "") + fileName
+    root.exportOpen = true
+    Qt.callLater(function() {
+      exportPathField.forceActiveFocus()
+      exportPathField.selectAll()
+    })
+  }
+
+  function _submitUrl() {
+    if (!root.service || root.service.busy) return
+    var url = Logic.sanitizeUrlInput(urlField.text)
+    if (url === "") {
+      root.service.quickCopy()
+      return
+    }
+    var trackId = (root.service.tracksUrl === url) ? root.selectedTrackId : ""
+    root.service.fetchUrl(url, trackId)
+  }
+
+  function _submitExport() {
+    if (!root.service || root.service.exportBusy) return
+    root.service.exportEntry(root.exportTargetId, exportPathField.text, false)
+  }
+
+  onOpenChanged: {
+    if (open) {
+      root._syncSettingsFields()
+      if (root.service && root.service.historyLimit > 0) {
+        root.service.refreshHistory()
+      }
+      Qt.callLater(function() {
+        if (root.open) urlField.forceActiveFocus()
+      })
+    } else {
+      root.confirmMode = ""
+      root.exportOpen = false
+      if (trackDropdown.popupOpen) trackDropdown.close()
+    }
+  }
+
+  Item {
+    id: keyCatcher
+    anchors.fill: parent
+    focus: true
+
+    Commons.Translations {
+      id: strings
+      directory: Qt.resolvedUrl("i18n")
+    }
+
+    Timer {
+      id: settingsSavedTimer
+      interval: 2000
+      repeat: false
+    }
+
+    Connections {
+      target: root.service
+
+      function onPasteReceived(url) {
+        if (!root.open || url === "") return
+        urlField.text = url
+        urlField.cursorPosition = urlField.text.length
+        root.selectedTrackId = ""
+      }
+
+      function onExportOverwriteNeeded(itemId, path) {
+        root.confirmMode = "overwrite"
+        root.confirmItemId = itemId
+        root.confirmPath = path
+        confirmDialog.selectedIndex = 0
+        keyCatcher.forceActiveFocus()
+      }
+
+      function onExportCompleted(path) {
+        root.exportOpen = false
+        root.confirmMode = ""
+      }
+
+      function onSettingsSaved() {
+        settingsSavedTimer.restart()
+      }
+
+      function onLatestCleared() {
+        if (root.exportOpen && root.exportTargetId === "latest") {
+          root.exportOpen = false
+        }
+        if (root.confirmMode === "overwrite" && root.confirmItemId === "latest") {
+          root.confirmMode = ""
+        }
+      }
+    }
+
+    Keys.onPressed: function(event) {
+      if (confirmDialog.opened && confirmDialog.handleKey(event)) {
+        event.accepted = true
+        return
+      }
+      if (event.key === Qt.Key_Escape) {
+        if (trackDropdown.popupOpen) {
+          trackDropdown.close()
+        } else if (root.exportOpen) {
+          root.exportOpen = false
+          urlField.forceActiveFocus()
+        } else {
+          // Esc closes the panel WITHOUT canceling active work.
+          root.requestClose()
+        }
+        event.accepted = true
+      }
+    }
+
+    Flickable {
+      id: panelFlick
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: contentColumn.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
+      ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+      Column {
+        id: contentColumn
+        width: panelFlick.width
+        spacing: Style.space(12)
+
+        // ---- Header
+        PanelHero {
+          width: parent.width
+          title: strings.t("plugin.title")
+          meta: root.heroMetaText
+          detail: settingsSavedTimer.running ? strings.t("settings.saved").toUpperCase() : ""
+          foreground: root.panelForeground
+          fontFamily: root.panelFont
+
+          iconComponent: Component {
+            Text {
+              textFormat: Text.PlainText
+              text: root.iconGlyph
+              color: root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.display
+            }
+          }
+
+          trailingControl: Component {
+            Row {
+              spacing: Style.space(6)
+
+              PanelActionButton {
+                iconText: "󰒓"
+                tooltipText: strings.t("hero.settings")
+                foreground: root.panelForeground
+                fontFamily: root.panelFont
+                outlined: root.settingsExpanded
+                bordered: true
+                focusable: true
+                onClicked: {
+                  root.settingsExpanded = !root.settingsExpanded
+                  if (root.settingsExpanded) root._syncSettingsFields()
+                }
+              }
+            }
+          }
+        }
+
+        PanelSeparator { foreground: root.panelForeground }
+
+        // ---- Active Job Banner
+        BorderSurface {
+          width: parent.width
+          visible: root.service !== null && root.service.busy
+          implicitHeight: activeJobRow.implicitHeight + Style.space(16)
+          color: Style.controlFill(false, true, root.panelForeground, root.panelAccent)
+          borderSpec: Border.controlSpec("selected", root.panelForeground, root.panelAccent)
+          radius: Style.cornerRadius
+
+          RowLayout {
+            id: activeJobRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            spacing: Style.space(8)
+
+            Text {
+              id: busySpinner
+              textFormat: Text.PlainText
+              text: "󰑐"
+              color: root.panelAccent
+              font.family: root.panelFont
+              font.pixelSize: Style.font.icon
+
+              RotationAnimation on rotation {
+                from: 0
+                to: 360
+                duration: Style.duration(1200)
+                loops: Animation.Infinite
+                running: root.open && root.service !== null && root.service.busy && Style.duration(1200) > 0
+              }
+            }
+
+            Column {
+              Layout.fillWidth: true
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.service && root.service.activeAction === "quick"
+                  ? strings.t("job.active.quick")
+                  : strings.t("job.active.fetch")
+                color: root.panelForeground
+                font.family: root.panelFont
+                font.pixelSize: Style.font.body
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                width: parent.width
+                visible: text !== ""
+                textFormat: Text.PlainText
+                text: root.service ? root.service.activeUrl : ""
+                color: root.panelDim
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideMiddle
+              }
+            }
+
+            Button {
+              text: strings.t("job.cancel")
+              bordered: true
+              focusable: true
+              foreground: root.panelUrgent
+              accent: root.panelUrgent
+              fontFamily: root.panelFont
+              onClicked: if (root.service) root.service.cancelJob()
+            }
+          }
+        }
+
+        // ---- Manual Copy / Latest Result Banner
+        BorderSurface {
+          width: parent.width
+          visible: root.service !== null
+            && !root.service.busy
+            && root.service.latestAvailable
+            && (root.service.statusKind === "manualCopy" || root.service.historyLimit === 0)
+          implicitHeight: latestColumn.implicitHeight + Style.space(16)
+          color: Style.normalFillFor(root.panelForeground, root.panelAccent)
+          borderSpec: Border.controlSpec(
+            root.service && root.service.statusKind === "manualCopy" ? "focus" : "normal",
+            root.panelForeground,
+            root.panelAccent
+          )
+          radius: Style.cornerRadius
+
+          Column {
+            id: latestColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            spacing: Style.space(6)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.service && root.service.statusKind === "manualCopy"
+                ? strings.t("banner.manualCopy.title")
+                : strings.t("banner.latest.title")
+              color: root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.body
+              font.bold: true
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              width: parent.width
+              visible: root.service && root.service.latestTitle !== ""
+              textFormat: Text.PlainText
+              text: root.service ? root.service.latestTitle : ""
+              color: root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.service && root.service.statusKind === "manualCopy"
+                ? strings.t("banner.manualCopy.body")
+                : strings.t("banner.latest.body")
+              color: root.panelDim
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Row {
+              spacing: Style.space(8)
+
+              Button {
+                text: strings.t("banner.copyLatest")
+                iconText: "󰆏"
+                bordered: true
+                selected: root.service && root.service.statusKind === "manualCopy"
+                focusable: true
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                fontFamily: root.panelFont
+                onClicked: if (root.service) root.service.copyEntry("latest")
+              }
+
+              Button {
+                text: strings.t("banner.exportLatest")
+                iconText: "󰠘"
+                bordered: true
+                focusable: true
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                fontFamily: root.panelFont
+                onClicked: root._openExport("latest", root.service ? root.service.latestTitle : "")
+              }
+
+              Button {
+                text: strings.t("banner.clearLatest")
+                iconText: "󰆴"
+                bordered: true
+                focusable: true
+                foreground: root.panelUrgent
+                accent: root.panelUrgent
+                fontFamily: root.panelFont
+                onClicked: if (root.service) root.service.deleteEntry("latest")
+              }
+            }
+          }
+        }
+
+        // ---- Error / Notice Banner
+        BorderSurface {
+          width: parent.width
+          visible: root.service !== null && (root.service.lastError !== "" || root.service.statusNotice !== "")
+          implicitHeight: feedbackRow.implicitHeight + Style.space(12)
+          color: "transparent"
+          borderSpec: Border.flat(
+            root.service && root.service.lastError !== "" ? root.panelUrgent : root.panelAccent,
+            Style.normalBorderWidth
+          )
+          radius: Style.cornerRadius
+
+          RowLayout {
+            id: feedbackRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.service
+                ? (root.service.lastError !== "" ? root.service.lastError : root.service.statusNotice)
+                : ""
+              color: root.service && root.service.lastError !== "" ? root.panelUrgent : root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            PanelActionButton {
+              iconText: "✕"
+              tooltipText: strings.t("banner.dismiss")
+              foreground: root.panelForeground
+              fontFamily: root.panelFont
+              onClicked: if (root.service) root.service.clearBanner()
+            }
+          }
+        }
+
+        // ---- URL & Tracks Section
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+
+          PanelSectionHeader {
+            text: strings.t("section.url")
+            foreground: root.panelForeground
+            fontFamily: root.panelFont
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            TextField {
+              id: urlField
+              Layout.fillWidth: true
+              placeholderText: strings.t("url.placeholder")
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              font.family: root.panelFont
+              onTextChanged: {
+                if (root.service && root.service.tracksUrl !== text.trim()) {
+                  root.selectedTrackId = ""
+                }
+              }
+              onAccepted: root._submitUrl()
+              Keys.onPressed: function(event) {
+                if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
+                  if (root.service) root.service.requestPaste()
+                  event.accepted = true
+                }
+              }
+            }
+
+            PanelActionButton {
+              iconText: "󰆒"
+              tooltipText: strings.t("url.paste")
+              foreground: root.panelForeground
+              fontFamily: root.panelFont
+              bordered: true
+              focusable: true
+              onClicked: if (root.service) root.service.requestPaste()
+            }
+
+            Button {
+              text: root.service && root.service.tracksLoading
+                ? strings.t("url.tracks.loading")
+                : strings.t("url.tracks")
+              bordered: true
+              focusable: true
+              enabled: root.service !== null && !root.service.tracksLoading && urlField.text.trim() !== ""
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              fontFamily: root.panelFont
+              onClicked: {
+                if (root.service) {
+                  root.selectedTrackId = ""
+                  root.service.loadTracks(urlField.text)
+                }
+              }
+            }
+          }
+
+          Dropdown {
+            id: trackDropdown
+            width: parent.width
+            visible: root.service !== null && root.service.tracks.length > 0 && root.service.tracksUrl === urlField.text.trim()
+            label: strings.t("tracks.label") + " (" + strings.tn("tracks.found", root.service ? root.service.tracks.length : 0).arg(Commons.I18n.formatNumber(root.service ? root.service.tracks.length : 0)) + ")"
+            value: root.selectedTrackId
+            options: root.trackDropdownOptions
+            foreground: root.panelForeground
+            accent: root.panelAccent
+            fontFamily: root.panelFont
+            onChanged: function(val) { root.selectedTrackId = val }
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Button {
+              Layout.fillWidth: true
+              text: strings.t("url.fetch")
+              iconText: "󰆏"
+              bordered: true
+              selected: true
+              focusable: true
+              enabled: root.service !== null && !root.service.busy && urlField.text.trim() !== ""
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              fontFamily: root.panelFont
+              onClicked: root._submitUrl()
+            }
+
+            Button {
+              text: strings.t("hero.quickCopy")
+              iconText: "󰨗"
+              bordered: true
+              focusable: true
+              enabled: root.service !== null && !root.service.busy
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              fontFamily: root.panelFont
+              onClicked: if (root.service) root.service.quickCopy()
+            }
+          }
+        }
+
+        // ---- Inline Export Path Prompt
+        BorderSurface {
+          width: parent.width
+          visible: root.exportOpen
+          implicitHeight: exportColumn.implicitHeight + Style.space(16)
+          color: Style.normalFillFor(root.panelForeground, root.panelAccent)
+          borderSpec: Border.controlSpec("focus", root.panelForeground, root.panelAccent)
+          radius: Style.cornerRadius
+
+          Column {
+            id: exportColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(10)
+            spacing: Style.space(8)
+
+            PanelSectionHeader {
+              text: strings.t("export.title")
+              foreground: root.panelForeground
+              fontFamily: root.panelFont
+            }
+
+            Text {
+              width: parent.width
+              visible: root.exportTargetTitle !== ""
+              textFormat: Text.PlainText
+              text: root.exportTargetTitle
+              color: root.panelDim
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            TextField {
+              id: exportPathField
+              width: parent.width
+              placeholderText: strings.t("export.placeholder")
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              font.family: root.panelFont
+              onAccepted: root._submitExport()
+            }
+
+            Row {
+              spacing: Style.space(8)
+
+              Button {
+                text: strings.t("export.save")
+                iconText: "󰠘"
+                bordered: true
+                selected: true
+                focusable: true
+                enabled: root.service !== null && !root.service.exportBusy && exportPathField.text.trim() !== ""
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                fontFamily: root.panelFont
+                onClicked: root._submitExport()
+              }
+
+              Button {
+                text: strings.t("export.cancel")
+                bordered: true
+                focusable: true
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                fontFamily: root.panelFont
+                onClicked: root.exportOpen = false
+              }
+            }
+          }
+        }
+
+        PanelSeparator { foreground: root.panelForeground }
+
+        // ---- History Section
+        Column {
+          width: parent.width
+          spacing: Style.space(8)
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelSectionHeader {
+              text: strings.t("section.history")
+              foreground: root.panelForeground
+              fontFamily: root.panelFont
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.service !== null && root.service.historyLimit > 0
+              textFormat: Text.PlainText
+              text: strings.tn("history.count", root.service ? root.service.historyItems.length : 0)
+                .arg(Commons.I18n.formatNumber(root.service ? root.service.historyItems.length : 0))
+              color: root.panelDim
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+            }
+
+            PanelActionButton {
+              visible: root.service !== null && root.service.historyLimit > 0
+              iconText: "󰑐"
+              tooltipText: strings.t("history.refresh")
+              foreground: root.panelForeground
+              fontFamily: root.panelFont
+              enabled: root.service !== null && !root.service.historyLoading
+              onClicked: if (root.service) root.service.refreshHistory()
+            }
+
+            PanelActionButton {
+              visible: root.service !== null && (
+                (root.service.historyLimit > 0 && root.service.historyItems.length > 0)
+                || root.service.latestAvailable
+              )
+              iconText: "󰆴"
+              tooltipText: strings.t("history.clear")
+              foreground: root.panelForeground
+              hoverColor: root.panelUrgent
+              fontFamily: root.panelFont
+              onClicked: {
+                root.confirmMode = "clear"
+                confirmDialog.selectedIndex = 0
+                keyCatcher.forceActiveFocus()
+              }
+            }
+          }
+
+          Text {
+            width: parent.width
+            visible: root.service !== null && root.service.historyLimit === 0
+            textFormat: Text.PlainText
+            text: strings.t("history.disabled")
+            color: root.panelDim
+            font.family: root.panelFont
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            width: parent.width
+            visible: root.service !== null && root.service.historyLimit > 0 && root.service.historyItems.length === 0
+            textFormat: Text.PlainText
+            text: strings.t("history.empty")
+            color: root.panelDim
+            font.family: root.panelFont
+            font.pixelSize: Style.font.caption
+          }
+
+          Repeater {
+            model: root.service && root.service.historyLimit > 0 ? root.service.historyItems : []
+
+            BorderSurface {
+              required property var modelData
+              width: contentColumn.width
+              implicitHeight: rowLayout.implicitHeight + Style.space(12)
+              color: rowHover.containsMouse
+                ? Style.hoverFillFor(root.panelForeground, root.panelAccent)
+                : "transparent"
+              borderSpec: Border.controlSpec(rowHover.containsMouse ? "hover-cursor" : "normal", root.panelForeground, root.panelAccent)
+              radius: Style.cornerRadius
+
+              MouseArea {
+                id: rowHover
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+              }
+
+              RowLayout {
+                id: rowLayout
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(8)
+                spacing: Style.space(8)
+
+                Column {
+                  Layout.fillWidth: true
+                  spacing: Style.space(2)
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: modelData.title !== "" ? modelData.title : strings.t("history.untitled")
+                    color: root.panelForeground
+                    font.family: root.panelFont
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: {
+                      var parts = []
+                      if (modelData.channel) parts.push(modelData.channel)
+                      if (modelData.language) parts.push(modelData.language)
+                      var formattedDate = Logic.formatHistoryDate(modelData.date, root.formatLocale)
+                      if (formattedDate !== "") parts.push(formattedDate)
+                      return parts.join(" · ")
+                    }
+                    color: root.panelDim
+                    font.family: root.panelFont
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                  }
+                }
+
+                PanelActionButton {
+                  iconText: "󰆏"
+                  tooltipText: strings.t("history.copy")
+                  foreground: root.panelForeground
+                  fontFamily: root.panelFont
+                  onClicked: if (root.service) root.service.copyEntry(modelData.id)
+                }
+
+                PanelActionButton {
+                  iconText: "󰠘"
+                  tooltipText: strings.t("history.export")
+                  foreground: root.panelForeground
+                  fontFamily: root.panelFont
+                  onClicked: root._openExport(modelData.id, modelData.title)
+                }
+
+                PanelActionButton {
+                  iconText: "󰆴"
+                  tooltipText: strings.t("history.delete")
+                  foreground: root.panelForeground
+                  hoverColor: root.panelUrgent
+                  fontFamily: root.panelFont
+                  onClicked: if (root.service) root.service.deleteEntry(modelData.id)
+                }
+              }
+            }
+          }
+        }
+
+        // ---- Collapsible Settings Section
+        PanelSeparator {
+          visible: root.settingsExpanded
+          foreground: root.panelForeground
+        }
+
+        Column {
+          width: parent.width
+          visible: root.settingsExpanded
+          spacing: Style.space(8)
+
+          PanelSectionHeader {
+            text: strings.t("section.settings")
+            foreground: root.panelForeground
+            fontFamily: root.panelFont
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("settings.languages")
+              color: root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            TextField {
+              id: languagesField
+              width: parent.width
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              font.family: root.panelFont
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: strings.t("settings.languages.hint")
+              color: root.panelDim
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Column {
+              Layout.fillWidth: true
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("settings.translations")
+                color: root.panelForeground
+                font.family: root.panelFont
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("settings.translations.hint")
+                color: root.panelDim
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            ToggleSwitch {
+              id: translationsSwitch
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              onToggled: checked = !checked
+            }
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: strings.t("settings.limit")
+              color: root.panelForeground
+              font.family: root.panelFont
+              font.pixelSize: Style.font.body
+              elide: Text.ElideRight
+            }
+
+            TextField {
+              id: limitField
+              Layout.preferredWidth: Style.space(76)
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              font.family: root.panelFont
+              validator: IntValidator { bottom: 0; top: 200 }
+            }
+          }
+
+          Button {
+            text: strings.t("settings.save")
+            iconText: "󰄬"
+            bordered: true
+            selected: true
+            focusable: true
+            foreground: root.panelForeground
+            accent: root.panelAccent
+            fontFamily: root.panelFont
+            onClicked: {
+              if (!root.service) return
+              root.service.saveSettings(
+                languagesField.text,
+                translationsSwitch.checked,
+                Logic.clampLimit(limitField.text)
+              )
+            }
+          }
+        }
+      }
+    }
+
+    ConfirmDialog {
+      id: confirmDialog
+      anchors.fill: parent
+      opened: root.confirmMode !== ""
+      message: root.confirmMode === "overwrite"
+        ? strings.t("confirm.overwrite").arg(Logic.safePlainText(root.confirmPath, 220))
+        : strings.t("confirm.clearHistory")
+      cancelText: strings.t("confirm.cancelButton")
+      confirmText: root.confirmMode === "overwrite"
+        ? strings.t("confirm.overwriteButton")
+        : strings.t("confirm.clearButton")
+      background: Commons.Color.popups.background
+      foreground: root.panelForeground
+      selectedText: root.panelUrgent
+      fontFamily: root.panelFont
+      onCanceled: root.confirmMode = ""
+      onConfirmed: {
+        var mode = root.confirmMode
+        var itemId = root.confirmItemId
+        var path = root.confirmPath
+        root.confirmMode = ""
+        if (!root.service) return
+        if (mode === "overwrite") {
+          root.service.exportEntry(itemId, path, true)
+        } else if (mode === "clear") {
+          root.service.clearHistory()
+        }
+      }
+    }
+  }
+}
