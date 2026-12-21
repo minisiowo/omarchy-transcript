@@ -234,17 +234,48 @@ KeyboardPanel {
               rightPadding: LayoutMirroring.enabled ? 0 : root.cardPadding
 
               PanelActionButton {
+                id: settingsButton
+                property bool hoveredState: false
                 size: root.compactIconSize
-                iconText: "󰒓"
+                iconText: ""
                 tooltipText: strings.t("hero.settings")
                 foreground: root.panelForeground
                 fontFamily: root.panelFont
                 outlined: root.settingsExpanded
                 bordered: true
                 focusable: true
+                onHovered: function(isHovered) { hoveredState = isHovered }
                 onClicked: {
                   root.settingsExpanded = !root.settingsExpanded
                   if (root.settingsExpanded) root._syncSettingsFields()
+                }
+
+                FontMetrics {
+                  id: settingsGlyphMetrics
+                  font.family: settingsButton.fontFamily
+                  font.pixelSize: settingsButton.fontSize
+                }
+
+                Text {
+                  id: settingsGlyph
+                  readonly property rect tightRect: settingsGlyphMetrics.font
+                    ? settingsGlyphMetrics.tightBoundingRect(text)
+                    : Qt.rect(0, 0, 0, 0)
+                  textFormat: Text.PlainText
+                  text: "󰒓"
+                  color: settingsButton.enabled
+                    ? ((settingsButton.hoveredState || settingsButton.hasCursor)
+                      ? (settingsButton.outlined ? root.panelAccent : settingsButton.hoverColor)
+                      : settingsButton.foreground)
+                    : Qt.darker(settingsButton.foreground, 2.0)
+                  font.family: settingsButton.fontFamily
+                  font.pixelSize: settingsButton.fontSize
+                  x: tightRect.width > 0
+                    ? (settingsButton.width - tightRect.width) / 2 - tightRect.x
+                    : (settingsButton.width - width) / 2
+                  y: tightRect.height > 0
+                    ? (settingsButton.height - tightRect.height) / 2 - baselineOffset - tightRect.y
+                    : (settingsButton.height - height) / 2
                 }
               }
             }
