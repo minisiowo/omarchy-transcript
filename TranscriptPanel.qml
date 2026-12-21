@@ -22,6 +22,17 @@ KeyboardPanel {
   readonly property string panelFont: bar ? bar.fontFamily : Style.font.family
   readonly property var formatLocale: Qt.locale(Commons.I18n.formatLocale)
 
+  // Shared theme-scaled dimensions derived from native controls and Style tokens
+  readonly property int controlGap: Style.spacing.controlGap
+  readonly property int sectionGap: Style.spacing.xxl
+  readonly property int cardPadding: Style.spacing.xl
+  readonly property int compactIconSize: Math.round(Math.max(Style.space(26), Style.font.icon + Style.spacing.md * 2)) | 1
+  readonly property int controlHeight: Math.max(
+    Style.spacing.controlHeight,
+    Math.ceil(urlField.implicitHeight),
+    Math.ceil(fetchButton.implicitHeight)
+  )
+
   property string selectedTrackId: ""
   property bool settingsExpanded: false
   property bool exportOpen: false
@@ -195,7 +206,7 @@ KeyboardPanel {
       Column {
         id: contentColumn
         width: panelFlick.width
-        spacing: Style.space(12)
+        spacing: root.sectionGap
 
         // ---- Header
         PanelHero {
@@ -218,9 +229,12 @@ KeyboardPanel {
 
           trailingControl: Component {
             Row {
-              spacing: Style.space(6)
+              spacing: root.controlGap
+              leftPadding: LayoutMirroring.enabled ? root.cardPadding : 0
+              rightPadding: LayoutMirroring.enabled ? 0 : root.cardPadding
 
               PanelActionButton {
+                size: root.compactIconSize
                 iconText: "󰒓"
                 tooltipText: strings.t("hero.settings")
                 foreground: root.panelForeground
@@ -243,7 +257,7 @@ KeyboardPanel {
         BorderSurface {
           width: parent.width
           visible: root.service !== null && root.service.busy
-          implicitHeight: activeJobRow.implicitHeight + Style.space(16)
+          implicitHeight: activeJobRow.implicitHeight + root.cardPadding * 2
           color: Style.controlFill(false, true, root.panelForeground, root.panelAccent)
           borderSpec: Border.controlSpec("selected", root.panelForeground, root.panelAccent)
           radius: Style.cornerRadius
@@ -252,12 +266,14 @@ KeyboardPanel {
             id: activeJobRow
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.leftMargin: root.cardPadding
+            anchors.rightMargin: root.cardPadding
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(10)
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
             Text {
               id: busySpinner
+              Layout.alignment: Qt.AlignVCenter
               textFormat: Text.PlainText
               text: "󰑐"
               color: root.panelAccent
@@ -275,7 +291,8 @@ KeyboardPanel {
 
             Column {
               Layout.fillWidth: true
-              spacing: Style.space(2)
+              Layout.minimumWidth: 0
+              spacing: Style.spacing.xxs
 
               Text {
                 width: parent.width
@@ -303,6 +320,9 @@ KeyboardPanel {
             }
 
             Button {
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
+              Layout.alignment: Qt.AlignVCenter
               text: strings.t("job.cancel")
               bordered: true
               focusable: true
@@ -321,7 +341,7 @@ KeyboardPanel {
             && !root.service.busy
             && root.service.latestAvailable
             && (root.service.statusKind === "manualCopy" || root.service.historyLimit === 0)
-          implicitHeight: latestColumn.implicitHeight + Style.space(16)
+          implicitHeight: latestColumn.implicitHeight + root.cardPadding * 2
           color: Style.normalFillFor(root.panelForeground, root.panelAccent)
           borderSpec: Border.controlSpec(
             root.service && root.service.statusKind === "manualCopy" ? "focus" : "normal",
@@ -334,50 +354,61 @@ KeyboardPanel {
             id: latestColumn
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.leftMargin: root.cardPadding
+            anchors.rightMargin: root.cardPadding
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(10)
-            spacing: Style.space(6)
+            spacing: root.controlGap
 
-            Text {
+            Column {
               width: parent.width
-              textFormat: Text.PlainText
-              text: root.service && root.service.statusKind === "manualCopy"
-                ? strings.t("banner.manualCopy.title")
-                : strings.t("banner.latest.title")
-              color: root.panelForeground
-              font.family: root.panelFont
-              font.pixelSize: Style.font.body
-              font.bold: true
-              wrapMode: Text.WordWrap
+              spacing: Style.spacing.labelGap
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.service && root.service.statusKind === "manualCopy"
+                  ? strings.t("banner.manualCopy.title")
+                  : strings.t("banner.latest.title")
+                color: root.panelForeground
+                font.family: root.panelFont
+                font.pixelSize: Style.font.body
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
+
+              Text {
+                width: parent.width
+                visible: root.service && root.service.latestTitle !== ""
+                textFormat: Text.PlainText
+                text: root.service ? root.service.latestTitle : ""
+                color: root.panelForeground
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.service && root.service.statusKind === "manualCopy"
+                  ? strings.t("banner.manualCopy.body")
+                  : strings.t("banner.latest.body")
+                color: root.panelDim
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
             }
 
-            Text {
+            RowLayout {
               width: parent.width
-              visible: root.service && root.service.latestTitle !== ""
-              textFormat: Text.PlainText
-              text: root.service ? root.service.latestTitle : ""
-              color: root.panelForeground
-              font.family: root.panelFont
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-            }
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: root.service && root.service.statusKind === "manualCopy"
-                ? strings.t("banner.manualCopy.body")
-                : strings.t("banner.latest.body")
-              color: root.panelDim
-              font.family: root.panelFont
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-
-            Row {
-              spacing: Style.space(8)
+              spacing: root.controlGap
 
               Button {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
                 text: strings.t("banner.copyLatest")
                 iconText: "󰆏"
                 bordered: true
@@ -390,6 +421,10 @@ KeyboardPanel {
               }
 
               Button {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
                 text: strings.t("banner.exportLatest")
                 iconText: "󰠘"
                 bordered: true
@@ -401,6 +436,10 @@ KeyboardPanel {
               }
 
               Button {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
                 text: strings.t("banner.clearLatest")
                 iconText: "󰆴"
                 bordered: true
@@ -418,7 +457,7 @@ KeyboardPanel {
         BorderSurface {
           width: parent.width
           visible: root.service !== null && (root.service.lastError !== "" || root.service.statusNotice !== "")
-          implicitHeight: feedbackRow.implicitHeight + Style.space(12)
+          implicitHeight: feedbackRow.implicitHeight + root.cardPadding * 2
           color: "transparent"
           borderSpec: Border.flat(
             root.service && root.service.lastError !== "" ? root.panelUrgent : root.panelAccent,
@@ -430,12 +469,14 @@ KeyboardPanel {
             id: feedbackRow
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.leftMargin: root.cardPadding
+            anchors.rightMargin: root.cardPadding
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
             Text {
               Layout.fillWidth: true
+              Layout.minimumWidth: 0
               textFormat: Text.PlainText
               text: root.service
                 ? (root.service.lastError !== "" ? root.service.lastError : root.service.statusNotice)
@@ -447,10 +488,15 @@ KeyboardPanel {
             }
 
             PanelActionButton {
+              size: root.compactIconSize
+              Layout.preferredWidth: root.compactIconSize
+              Layout.preferredHeight: root.compactIconSize
+              Layout.alignment: Qt.AlignVCenter
               iconText: "✕"
               tooltipText: strings.t("banner.dismiss")
               foreground: root.panelForeground
               fontFamily: root.panelFont
+              focusable: true
               onClicked: if (root.service) root.service.clearBanner()
             }
           }
@@ -459,7 +505,7 @@ KeyboardPanel {
         // ---- URL & Tracks Section
         Column {
           width: parent.width
-          spacing: Style.space(8)
+          spacing: root.controlGap
 
           PanelSectionHeader {
             text: strings.t("section.url")
@@ -469,11 +515,14 @@ KeyboardPanel {
 
           RowLayout {
             width: parent.width
-            spacing: Style.space(6)
+            spacing: root.controlGap
 
             TextField {
               id: urlField
               Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
               placeholderText: strings.t("url.placeholder")
               foreground: root.panelForeground
               accent: root.panelAccent
@@ -493,6 +542,10 @@ KeyboardPanel {
             }
 
             PanelActionButton {
+              size: root.controlHeight
+              Layout.preferredWidth: root.controlHeight
+              Layout.preferredHeight: root.controlHeight
+              Layout.alignment: Qt.AlignVCenter
               iconText: "󰆒"
               tooltipText: strings.t("url.paste")
               foreground: root.panelForeground
@@ -503,6 +556,9 @@ KeyboardPanel {
             }
 
             Button {
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
+              Layout.alignment: Qt.AlignVCenter
               text: root.service && root.service.tracksLoading
                 ? strings.t("url.tracks.loading")
                 : strings.t("url.tracks")
@@ -524,6 +580,7 @@ KeyboardPanel {
           Dropdown {
             id: trackDropdown
             width: parent.width
+            rowHeight: root.controlHeight
             visible: root.service !== null && root.service.tracks.length > 0 && root.service.tracksUrl === urlField.text.trim()
             label: strings.t("tracks.label") + " (" + strings.tn("tracks.found", root.service ? root.service.tracks.length : 0).arg(Commons.I18n.formatNumber(root.service ? root.service.tracks.length : 0)) + ")"
             value: root.selectedTrackId
@@ -536,10 +593,14 @@ KeyboardPanel {
 
           RowLayout {
             width: parent.width
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
             Button {
+              id: fetchButton
               Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
               text: strings.t("url.fetch")
               iconText: "󰆏"
               bordered: true
@@ -553,6 +614,10 @@ KeyboardPanel {
             }
 
             Button {
+              Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
               text: strings.t("hero.quickCopy")
               iconText: "󰨗"
               bordered: true
@@ -570,7 +635,7 @@ KeyboardPanel {
         BorderSurface {
           width: parent.width
           visible: root.exportOpen
-          implicitHeight: exportColumn.implicitHeight + Style.space(16)
+          implicitHeight: exportColumn.implicitHeight + root.cardPadding * 2
           color: Style.normalFillFor(root.panelForeground, root.panelAccent)
           borderSpec: Border.controlSpec("focus", root.panelForeground, root.panelAccent)
           radius: Style.cornerRadius
@@ -579,30 +644,37 @@ KeyboardPanel {
             id: exportColumn
             anchors.left: parent.left
             anchors.right: parent.right
+            anchors.leftMargin: root.cardPadding
+            anchors.rightMargin: root.cardPadding
             anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(10)
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
-            PanelSectionHeader {
-              text: strings.t("export.title")
-              foreground: root.panelForeground
-              fontFamily: root.panelFont
-            }
-
-            Text {
+            Column {
               width: parent.width
-              visible: root.exportTargetTitle !== ""
-              textFormat: Text.PlainText
-              text: root.exportTargetTitle
-              color: root.panelDim
-              font.family: root.panelFont
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
+              spacing: Style.spacing.labelGap
+
+              PanelSectionHeader {
+                text: strings.t("export.title")
+                foreground: root.panelForeground
+                fontFamily: root.panelFont
+              }
+
+              Text {
+                width: parent.width
+                visible: root.exportTargetTitle !== ""
+                textFormat: Text.PlainText
+                text: root.exportTargetTitle
+                color: root.panelDim
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
             }
 
             TextField {
               id: exportPathField
               width: parent.width
+              height: root.controlHeight
               placeholderText: strings.t("export.placeholder")
               foreground: root.panelForeground
               accent: root.panelAccent
@@ -610,10 +682,15 @@ KeyboardPanel {
               onAccepted: root._submitExport()
             }
 
-            Row {
-              spacing: Style.space(8)
+            RowLayout {
+              width: parent.width
+              spacing: root.controlGap
 
               Button {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
                 text: strings.t("export.save")
                 iconText: "󰠘"
                 bordered: true
@@ -627,6 +704,10 @@ KeyboardPanel {
               }
 
               Button {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
                 text: strings.t("export.cancel")
                 bordered: true
                 focusable: true
@@ -644,13 +725,14 @@ KeyboardPanel {
         // ---- History Section
         Column {
           width: parent.width
-          spacing: Style.space(8)
+          spacing: root.controlGap
 
           RowLayout {
             width: parent.width
-            spacing: Style.space(6)
+            spacing: root.controlGap
 
             PanelSectionHeader {
+              Layout.alignment: Qt.AlignVCenter
               text: strings.t("section.history")
               foreground: root.panelForeground
               fontFamily: root.panelFont
@@ -658,39 +740,52 @@ KeyboardPanel {
 
             Text {
               Layout.fillWidth: true
-              visible: root.service !== null && root.service.historyLimit > 0
+              Layout.minimumWidth: 0
+              Layout.alignment: Qt.AlignVCenter
               textFormat: Text.PlainText
-              text: strings.tn("history.count", root.service ? root.service.historyItems.length : 0)
-                .arg(Commons.I18n.formatNumber(root.service ? root.service.historyItems.length : 0))
+              text: root.service !== null && root.service.historyLimit > 0
+                ? strings.tn("history.count", root.service.historyItems.length)
+                    .arg(Commons.I18n.formatNumber(root.service.historyItems.length))
+                : ""
               color: root.panelDim
               font.family: root.panelFont
               font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
 
-            PanelActionButton {
-              visible: root.service !== null && root.service.historyLimit > 0
-              iconText: "󰑐"
-              tooltipText: strings.t("history.refresh")
-              foreground: root.panelForeground
-              fontFamily: root.panelFont
-              enabled: root.service !== null && !root.service.historyLoading
-              onClicked: if (root.service) root.service.refreshHistory()
-            }
+            Row {
+              spacing: root.controlGap
+              Layout.rightMargin: root.cardPadding
+              Layout.alignment: Qt.AlignVCenter
 
-            PanelActionButton {
-              visible: root.service !== null && (
-                (root.service.historyLimit > 0 && root.service.historyItems.length > 0)
-                || root.service.latestAvailable
-              )
-              iconText: "󰆴"
-              tooltipText: strings.t("history.clear")
-              foreground: root.panelForeground
-              hoverColor: root.panelUrgent
-              fontFamily: root.panelFont
-              onClicked: {
-                root.confirmMode = "clear"
-                confirmDialog.selectedIndex = 0
-                keyCatcher.forceActiveFocus()
+              PanelActionButton {
+                size: root.compactIconSize
+                visible: root.service !== null && root.service.historyLimit > 0
+                iconText: "󰑐"
+                tooltipText: strings.t("history.refresh")
+                foreground: root.panelForeground
+                fontFamily: root.panelFont
+                focusable: true
+                enabled: root.service !== null && !root.service.historyLoading
+                onClicked: if (root.service) root.service.refreshHistory()
+              }
+
+              PanelActionButton {
+                size: root.compactIconSize
+                visible: root.service !== null
+                  && root.service.historyLimit > 0
+                  && root.service.historyItems.length > 0
+                iconText: "󰆴"
+                tooltipText: strings.t("history.clear")
+                foreground: root.panelForeground
+                hoverColor: root.panelUrgent
+                fontFamily: root.panelFont
+                focusable: true
+                onClicked: {
+                  root.confirmMode = "clear"
+                  confirmDialog.selectedIndex = 0
+                  keyCatcher.forceActiveFocus()
+                }
               }
             }
           }
@@ -714,6 +809,7 @@ KeyboardPanel {
             color: root.panelDim
             font.family: root.panelFont
             font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
           }
 
           Repeater {
@@ -722,7 +818,7 @@ KeyboardPanel {
             BorderSurface {
               required property var modelData
               width: contentColumn.width
-              implicitHeight: rowLayout.implicitHeight + Style.space(12)
+              implicitHeight: rowLayout.implicitHeight + root.cardPadding * 2
               color: rowHover.containsMouse
                 ? Style.hoverFillFor(root.panelForeground, root.panelAccent)
                 : "transparent"
@@ -740,13 +836,15 @@ KeyboardPanel {
                 id: rowLayout
                 anchors.left: parent.left
                 anchors.right: parent.right
+                anchors.leftMargin: root.cardPadding
+                anchors.rightMargin: root.cardPadding
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.margins: Style.space(8)
-                spacing: Style.space(8)
+                spacing: root.controlGap
 
                 Column {
                   Layout.fillWidth: true
-                  spacing: Style.space(2)
+                  Layout.minimumWidth: 0
+                  spacing: Style.spacing.xxs
 
                   Text {
                     width: parent.width
@@ -778,27 +876,42 @@ KeyboardPanel {
                 }
 
                 PanelActionButton {
+                  size: root.compactIconSize
+                  Layout.preferredWidth: root.compactIconSize
+                  Layout.preferredHeight: root.compactIconSize
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "󰆏"
                   tooltipText: strings.t("history.copy")
                   foreground: root.panelForeground
                   fontFamily: root.panelFont
+                  focusable: true
                   onClicked: if (root.service) root.service.copyEntry(modelData.id)
                 }
 
                 PanelActionButton {
+                  size: root.compactIconSize
+                  Layout.preferredWidth: root.compactIconSize
+                  Layout.preferredHeight: root.compactIconSize
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "󰠘"
                   tooltipText: strings.t("history.export")
                   foreground: root.panelForeground
                   fontFamily: root.panelFont
+                  focusable: true
                   onClicked: root._openExport(modelData.id, modelData.title)
                 }
 
                 PanelActionButton {
+                  size: root.compactIconSize
+                  Layout.preferredWidth: root.compactIconSize
+                  Layout.preferredHeight: root.compactIconSize
+                  Layout.alignment: Qt.AlignVCenter
                   iconText: "󰆴"
                   tooltipText: strings.t("history.delete")
                   foreground: root.panelForeground
                   hoverColor: root.panelUrgent
                   fontFamily: root.panelFont
+                  focusable: true
                   onClicked: if (root.service) root.service.deleteEntry(modelData.id)
                 }
               }
@@ -815,7 +928,7 @@ KeyboardPanel {
         Column {
           width: parent.width
           visible: root.settingsExpanded
-          spacing: Style.space(8)
+          spacing: root.controlGap
 
           PanelSectionHeader {
             text: strings.t("section.settings")
@@ -825,20 +938,23 @@ KeyboardPanel {
 
           Column {
             width: parent.width
-            spacing: Style.space(4)
+            spacing: Style.spacing.labelGap
 
             Text {
+              width: parent.width
               textFormat: Text.PlainText
               text: strings.t("settings.languages")
               color: root.panelForeground
               font.family: root.panelFont
               font.pixelSize: Style.font.caption
               font.bold: true
+              elide: Text.ElideRight
             }
 
             TextField {
               id: languagesField
               width: parent.width
+              height: root.controlHeight
               foreground: root.panelForeground
               accent: root.panelAccent
               font.family: root.panelFont
@@ -857,11 +973,12 @@ KeyboardPanel {
 
           RowLayout {
             width: parent.width
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
             Column {
               Layout.fillWidth: true
-              spacing: Style.space(2)
+              Layout.minimumWidth: 0
+              spacing: Style.spacing.xxs
 
               Text {
                 width: parent.width
@@ -886,6 +1003,7 @@ KeyboardPanel {
 
             ToggleSwitch {
               id: translationsSwitch
+              Layout.alignment: Qt.AlignVCenter
               foreground: root.panelForeground
               accent: root.panelAccent
               onToggled: checked = !checked
@@ -894,10 +1012,12 @@ KeyboardPanel {
 
           RowLayout {
             width: parent.width
-            spacing: Style.space(8)
+            spacing: root.controlGap
 
             Text {
               Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              Layout.alignment: Qt.AlignVCenter
               textFormat: Text.PlainText
               text: strings.t("settings.limit")
               color: root.panelForeground
@@ -909,6 +1029,8 @@ KeyboardPanel {
             TextField {
               id: limitField
               Layout.preferredWidth: Style.space(76)
+              Layout.preferredHeight: root.controlHeight
+              Layout.minimumHeight: root.controlHeight
               foreground: root.panelForeground
               accent: root.panelAccent
               font.family: root.panelFont
@@ -917,6 +1039,8 @@ KeyboardPanel {
           }
 
           Button {
+            width: parent.width
+            height: root.controlHeight
             text: strings.t("settings.save")
             iconText: "󰄬"
             bordered: true
