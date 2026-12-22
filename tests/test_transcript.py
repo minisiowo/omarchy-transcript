@@ -607,6 +607,7 @@ class TestBackendActionsAndStorage(unittest.TestCase):
             storage=self.storage,
         )
         self.assertTrue(exp1["ok"])
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         self.assertIn("# Demo Talk", target.read_text(encoding="utf-8"))
 
         # Existing file without overwrite -> error 'exists'
@@ -627,6 +628,7 @@ class TestBackendActionsAndStorage(unittest.TestCase):
             storage=self.storage,
         )
         self.assertTrue(exp2["ok"])
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         self.assertIn("# Demo Talk", target.read_text(encoding="utf-8"))
 
         # Invalid filenames / paths rejected
@@ -775,6 +777,15 @@ class TestSubprocessAndCliContract(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_subtitle_redirect_stays_on_allowed_https_hosts(self) -> None:
+        handler = transcript._SubtitleRedirectHandler()
+        req = transcript.urllib.request.Request("https://www.youtube.com/api/timedtext")
+        for url in ("http://www.youtube.com/", "https://youtube.com.example.org/"):
+            with self.assertRaises(transcript.BackendError):
+                handler.redirect_request(req, None, 302, "", {}, url)
+        url = "https://sub.googlevideo.com/captions"
+        self.assertEqual(handler.redirect_request(req, None, 302, "", {}, url).full_url, url)
 
     def test_ytdlp_timeout_missing_and_signin_errors(self) -> None:
         client = transcript.YtDlpClient(self.storage, timeout=1)

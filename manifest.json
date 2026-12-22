@@ -18,7 +18,7 @@
   },
   "barWidget": {
     "displayName": "Transcript",
-    "description": "Quick-copy YouTube transcripts on left click and open the transcript panel on right click.",
+    "description": "Left-click to open the panel. Right-click to copy a YouTube transcript.",
     "category": "Tools",
     "aliases": [
       "transcript",

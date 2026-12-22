@@ -365,7 +365,7 @@ def _atomic_export_bytes(path: Path, data: bytes, overwrite: bool) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=".omarchy-export-", dir=str(parent))
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o644)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -388,7 +388,7 @@ def _atomic_export_bytes(path: Path, data: bytes, overwrite: bool) -> None:
                 out_fd = os.open(
                     str(path),
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o644,
+                    0o600,
                 )
             except FileExistsError as exc:
                 raise BackendError("exists") from exc
@@ -1111,6 +1111,13 @@ def _is_allowed_subtitle_url(url: str) -> bool:
     return any(host.endswith(suffix) for suffix in SUBTITLE_ALLOWED_HOST_SUFFIXES)
 
 
+class _SubtitleRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_subtitle_url(newurl):
+            raise BackendError("Unexpected subtitle redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class YtDlpClient:
     def __init__(
         self,
@@ -1179,7 +1186,8 @@ class YtDlpClient:
                     sub_url,
                     headers={"User-Agent": "Mozilla/5.0"},
                 )
-                with urllib.request.urlopen(req, timeout=self.http_timeout) as resp:
+                opener = urllib.request.build_opener(_SubtitleRedirectHandler())
+                with opener.open(req, timeout=self.http_timeout) as resp:
                     data = resp.read(MAX_SUBTITLE_BYTES + 1)
                 if len(data) > MAX_SUBTITLE_BYTES:
                     raise BackendError("Subtitle data is too large")
@@ -1236,7 +1244,8 @@ class YtDlpClient:
             for preferred_ext in ("json3", "vtt"):
                 matches = sorted(Path(tmpdir).glob(f"*.{preferred_ext}"))
                 if matches:
-                    data = matches[0].read_bytes()
+                    with matches[0].open("rb") as handle:
+                        data = handle.read(MAX_SUBTITLE_BYTES + 1)
                     if len(data) > MAX_SUBTITLE_BYTES:
                         raise BackendError("Subtitle data is too large")
                     return data, preferred_ext
