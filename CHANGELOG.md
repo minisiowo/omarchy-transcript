@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## 1.0.0 — Unreleased
+## 1.0.0 — 2026-12-22
 
 Initial release of Omarchy Transcript (`io.github.minisiowo.transcript`).
 
