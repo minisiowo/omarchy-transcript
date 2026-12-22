@@ -952,7 +952,7 @@ KeyboardPanel {
                   fontFamily: root.panelFont
                   focusable: videoUrl !== ""
                   enabled: videoUrl !== ""
-                  onClicked: if (videoUrl !== "") Qt.openUrlExternally(videoUrl)
+                  onClicked: if (videoUrl !== "" && Qt.openUrlExternally(videoUrl)) root.requestClose()
                 }
 
                 PanelActionButton {
