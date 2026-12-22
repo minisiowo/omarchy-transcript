@@ -662,6 +662,106 @@ class TestBackendActionsAndStorage(unittest.TestCase):
         leftovers = [p for p in export_dir.iterdir() if p.name.startswith(".omarchy-export-")]
         self.assertEqual(leftovers, [])
 
+    def test_history_video_id_new_legacy_underscores_and_malformed(self) -> None:
+        cb = FakeClipboard("clip")
+        client = FakeYtDlpClient(self.info, self.subs)
+
+        # New entry stores explicit video_id in index.json and returns it from history
+        res = transcript.handle_request(
+            {"action": "fetch", "url": CANONICAL_URL, "limit": 5},
+            clipboard=cb,
+            storage=self.storage,
+            client=client,
+        )
+        self.assertTrue(res["ok"])
+        index_raw = json.loads(self.storage.index_path.read_text(encoding="utf-8"))
+        self.assertEqual(index_raw[0]["video_id"], VIDEO_ID)
+        hist_new = transcript.handle_request({"action": "history", "limit": 5}, clipboard=cb, storage=self.storage)
+        self.assertEqual(hist_new["items"][0]["video_id"], VIDEO_ID)
+
+        # Mixed index with explicit video_id, legacy ids (including underscores), and malformed entries.
+        # Note: none of these have entry JSON files on disk, proving list_history never reads full records.
+        index_fixture = [
+            {
+                "id": "1734882859000_dQw4w9WgXcQ_abcdef",
+                "video_id": "Ab_cd-12_9Z",
+                "title": "Explicit wins",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_ab_cd_ef_12_0123ab",
+                "title": "Legacy with underscores",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_dQw4w9WgXcQ_0123ab",
+                "video_id": "https://evil.example/watch?v=dQw4w9WgXcQ",
+                "title": "Malformed explicit fails closed",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_dQw4w9WgXcQ_0123ab",
+                "video_id": "short",
+                "title": "Short explicit fails closed",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_dQw4w9WgXcQ_0123AB",
+                "url": "https://evil.example/",
+                "title": "Uppercase hex legacy rejected",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "bad_dQw4w9WgXcQ_0123ab",
+                "title": "Non-numeric timestamp rejected",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_toolong123456_0123ab",
+                "title": "Wrong length legacy rejected",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": "1734882859000_dQw4w9WgXcQ_xyz123",
+                "title": "Non-hex suffix rejected",
+                "channel": "C",
+                "language": "en",
+                "date": "2026-01-01T00:00:00Z",
+            },
+        ]
+        self.storage.index_path.write_text(json.dumps(index_fixture), encoding="utf-8")
+
+        with mock.patch.object(transcript.Storage, "load_entry", side_effect=AssertionError("must not read full record")):
+            hist = transcript.handle_request({"action": "history", "limit": 20}, clipboard=cb, storage=self.storage)
+
+        self.assertTrue(hist["ok"])
+        by_title = {item["title"]: item for item in hist["items"]}
+        self.assertEqual(by_title["Explicit wins"]["video_id"], "Ab_cd-12_9Z")
+        self.assertEqual(by_title["Legacy with underscores"]["video_id"], "ab_cd_ef_12")
+        for title in (
+            "Malformed explicit fails closed",
+            "Short explicit fails closed",
+            "Uppercase hex legacy rejected",
+            "Non-numeric timestamp rejected",
+            "Wrong length legacy rejected",
+            "Non-hex suffix rejected",
+        ):
+            self.assertNotIn("video_id", by_title[title], f"{title} should not expose video_id")
+
 
 class TestSubprocessAndCliContract(unittest.TestCase):
     def setUp(self) -> None:

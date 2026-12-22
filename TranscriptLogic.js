@@ -7,6 +7,8 @@ var MAX_HISTORY_ITEMS = 200
 var MAX_TRACK_ITEMS = 512
 var DEFAULT_LANGUAGES = "original,en,pl"
 var DEFAULT_LIMIT = 20
+var YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
+var YOUTUBE_WATCH_BASE = "https://www.youtube.com/watch?v="
 
 function clampLimit(value) {
   var parsed = parseInt(value, 10)
@@ -90,6 +92,11 @@ function parseJsonResponse(raw) {
   }
 }
 
+function youtubeWatchUrl(videoId) {
+  if (typeof videoId !== "string" || !YOUTUBE_VIDEO_ID_RE.test(videoId)) return ""
+  return YOUTUBE_WATCH_BASE + videoId
+}
+
 function sanitizeHistoryItems(rawItems) {
   if (!Array.isArray(rawItems)) return []
   var out = []
@@ -101,6 +108,7 @@ function sanitizeHistoryItems(rawItems) {
     if (id === "") continue
     out.push({
       id: id,
+      video_id: youtubeWatchUrl(item.video_id) ? item.video_id : "",
       title: safePlainText(item.title, 180),
       channel: safePlainText(item.channel, 100),
       language: safePlainText(item.language, 40),

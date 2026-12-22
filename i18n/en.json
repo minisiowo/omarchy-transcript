@@ -1,6 +1,6 @@
 {
   "plugin.title": "Transcript",
-  "bar.tooltip.idle": "Transcript — Left click: Quick Copy · Right click: Panel",
+  "bar.tooltip.idle": "Transcript — Left click: Panel · Right click: Quick Copy",
   "bar.tooltip.busy": "Fetching transcript… Click for details",
   "bar.tooltip.success": "Transcript copied to clipboard",
   "bar.tooltip.manualCopy": "Transcript ready — clipboard changed, click to copy",
@@ -47,6 +47,7 @@
   "history.disabled": "History saving is disabled (limit is 0).",
   "history.empty": "No saved transcripts yet.",
   "history.untitled": "Untitled video",
+  "history.openVideo": "Open video on YouTube",
   "history.copy": "Copy Markdown",
   "history.export": "Export to .md",
   "history.delete": "Delete entry",

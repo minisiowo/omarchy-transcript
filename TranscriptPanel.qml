@@ -907,6 +907,21 @@ KeyboardPanel {
                 }
 
                 PanelActionButton {
+                  readonly property string videoUrl: Logic.youtubeWatchUrl(modelData.video_id)
+                  size: root.compactIconSize
+                  Layout.preferredWidth: root.compactIconSize
+                  Layout.preferredHeight: root.compactIconSize
+                  Layout.alignment: Qt.AlignVCenter
+                  iconText: "󰐊"
+                  tooltipText: strings.t("history.openVideo")
+                  foreground: root.panelForeground
+                  fontFamily: root.panelFont
+                  focusable: videoUrl !== ""
+                  enabled: videoUrl !== ""
+                  onClicked: if (videoUrl !== "") Qt.openUrlExternally(videoUrl)
+                }
+
+                PanelActionButton {
                   size: root.compactIconSize
                   Layout.preferredWidth: root.compactIconSize
                   Layout.preferredHeight: root.compactIconSize

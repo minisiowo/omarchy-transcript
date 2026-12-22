@@ -1,6 +1,6 @@
 {
   "plugin.title": "Transcript",
-  "bar.tooltip.idle": "Transcript — Lewy przycisk: Quick Copy · Prawy: Panel",
+  "bar.tooltip.idle": "Transcript — Lewy przycisk: Panel · Prawy: Quick Copy",
   "bar.tooltip.busy": "Pobieranie transkrypcji… Kliknij po szczegóły",
   "bar.tooltip.success": "Transkrypcja skopiowana do schowka",
   "bar.tooltip.manualCopy": "Transkrypcja gotowa — schowek uległ zmianie, kliknij aby skopiować",
@@ -51,6 +51,7 @@
   "history.disabled": "Zapis historii jest wyłączony (limit wynosi 0).",
   "history.empty": "Brak zapisanych transkrypcji.",
   "history.untitled": "Film bez tytułu",
+  "history.openVideo": "Otwórz film na YouTube",
   "history.copy": "Kopiuj Markdown",
   "history.export": "Eksportuj do .md",
   "history.delete": "Usuń wpis",

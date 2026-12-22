@@ -109,11 +109,11 @@ BarWidget {
     }
 
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) {
+      if (mouseButton === Qt.LeftButton) {
         root.togglePanel()
         return
       }
-      if (mouseButton === Qt.LeftButton) {
+      if (mouseButton === Qt.RightButton) {
         if (root.isBusy || root.effectiveStatus === "manualCopy") {
           root.open()
         } else if (root.service) {

@@ -7,9 +7,9 @@ Native Omarchy shell plugin (`io.github.minisiowo.transcript`) for copying YouTu
 - **Quick Copy**: Reads a YouTube URL from your Wayland clipboard once, fetches subtitles according to your language preference order, copies clean Markdown to the clipboard, and confirms with a desktop notification—without opening the panel.
 - **Interactive Panel**: Opens on the active monitor with full keyboard support (`Enter` submits, `Esc` closes without canceling a running fetch, explicit **Cancel** stops active work). Inspect available subtitle tracks, choose a specific track, and manage saved history.
 - **Always-Visible Bar Icon**:
-  - **Left click**: Runs Quick Copy (or opens the panel with active job details while fetching / when manual copy is waiting).
-  - **Right click**: Toggles the Transcript panel.
-- **Local History & Markdown Export**: Keeps the last 20 transcripts locally by default (configurable; set to `0` to disable saving). Re-copy offline, export to `.md` with explicit path selection and overwrite confirmation, delete single entries, or clear all history (which also clears the latest cached transcript). Even with history disabled, the latest result remains available for manual copy/export until replaced or cleared.
+  - **Left click**: Toggles the Transcript panel.
+  - **Right click**: Runs Quick Copy (or opens the panel with active job details while fetching / when manual copy is waiting).
+- **Local History & Markdown Export**: Keeps the last 20 transcripts locally by default (configurable; set to `0` to disable saving). Open the original video on YouTube directly from each history row, re-copy offline, export to `.md` with explicit path selection and overwrite confirmation, delete single entries, or clear all history (which also clears the latest cached transcript). Even with history disabled, the latest result remains available for manual copy/export until replaced or cleared.
 - **Live Localization**: Ships with English (`en`) and Polish (`pl`) translations that follow Omarchy's language setting live.
 
 ## Dependencies

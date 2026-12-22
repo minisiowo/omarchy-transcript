@@ -37,6 +37,7 @@ SUBTITLE_ALLOWED_HOST_SUFFIXES = (".youtube.com", ".googlevideo.com")
 SUBTITLE_ALLOWED_HOSTS = {"youtube.com", "www.youtube.com"}
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+LEGACY_ENTRY_ID_VIDEO_ID_RE = re.compile(r"^\d+_([A-Za-z0-9_-]{11})_[0-9a-f]{6}$")
 ENTRY_ID_RE = re.compile(r"^(?:latest|[A-Za-z0-9_-]{1,64})$")
 TRACK_ID_RE = re.compile(r"^(manual|auto|translation):([A-Za-z0-9._-]{1,32})$")
 LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
@@ -136,6 +137,25 @@ def parse_youtube_video_id(raw_url: str) -> str | None:
 
 def canonical_youtube_url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def resolve_history_video_id(item: dict[str, Any]) -> str:
+    """Return a validated 11-char YouTube video ID from a history index item.
+
+    Prefers an explicit `video_id` field for new entries and falls back to the
+    anchored legacy generated entry id pattern (`timestamp_videoid_hex6`).
+    """
+    if "video_id" in item and item["video_id"] is not None and item["video_id"] != "":
+        explicit = item["video_id"]
+        if isinstance(explicit, str) and VIDEO_ID_RE.fullmatch(explicit):
+            return explicit
+        return ""
+    entry_id = item.get("id")
+    if isinstance(entry_id, str):
+        match = LEGACY_ENTRY_ID_VIDEO_ID_RE.fullmatch(entry_id)
+        if match:
+            return match.group(1)
+    return ""
 
 
 def validate_languages(raw: Any) -> list[str]:
@@ -469,6 +489,9 @@ class Storage:
             "language": record["language"],
             "date": record["date"],
         }
+        video_id = record.get("video_id")
+        if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
+            summary["video_id"] = video_id
         index = [item for item in index if item.get("id") != entry_id]
         index.insert(0, summary)
 
@@ -490,16 +513,20 @@ class Storage:
         if limit <= 0:
             return []
         items = self._load_index()[:limit]
-        return [
-            {
+        out: list[dict[str, str]] = []
+        for item in items:
+            entry = {
                 "id": str(item.get("id", "")),
                 "title": str(item.get("title", "")),
                 "channel": str(item.get("channel", "")),
                 "language": str(item.get("language", "")),
                 "date": str(item.get("date", "")),
             }
-            for item in items
-        ]
+            video_id = resolve_history_video_id(item)
+            if video_id:
+                entry["video_id"] = video_id
+            out.append(entry)
+        return out
 
     def load_entry(self, entry_id: str) -> dict[str, Any]:
         path = self._entry_path(entry_id)

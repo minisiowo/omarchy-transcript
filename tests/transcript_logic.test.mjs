@@ -25,6 +25,7 @@ function loadLogic() {
     "safeSinkText",
     "sanitizeUrlInput",
     "parseJsonResponse",
+    "youtubeWatchUrl",
     "sanitizeHistoryItems",
     "sanitizeTracks",
     "suggestedExportFilename",
@@ -110,4 +111,17 @@ test("normalizeLanguages, clampLimit, and sanitizeUrlInput enforce bounds", () =
     Logic.sanitizeUrlInput("  https://youtu.be/abc123\nsecond line  "),
     "https://youtu.be/abc123"
   )
+})
+
+test("history only opens validated video IDs supplied by the backend", () => {
+  const id = "1734882859000_dQw4w9WgXcQ_abcdef"
+  const url = "https://example.org"
+  const [valid] = Logic.sanitizeHistoryItems([{id, url, video_id: "ab_cd_ef_12"}])
+  assert.equal(Logic.youtubeWatchUrl(valid.video_id), "https://www.youtube.com/watch?v=ab_cd_ef_12")
+  assert.equal("url" in valid, false)
+  // A missing ID can mean that the backend rejected a malformed explicit ID.
+  for (const video_id of [undefined, null, "", url, "short", "dQw4w9WgXcQ\n", 12345678901]) {
+    const [item] = Logic.sanitizeHistoryItems([{id, url, video_id}])
+    assert.equal(Logic.youtubeWatchUrl(item.video_id), "")
+  }
 })

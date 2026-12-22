@@ -10,12 +10,12 @@ pozostaje niezależny. Pierwszym źródłem jest YouTube.
    „Transcript — Quick Copy” w launcherze. Wtyczka odczytuje schowek raz,
    pokazuje na pasku stan pobierania i po sukcesie kopiuje Markdown.
    Powiadomienie potwierdza wynik. Nie trzeba otwierać panelu.
-2. **Panel**. Drugi skrót albo prawy przycisk na ikonie na pasku otwiera panel
+2. **Panel**. Drugi skrót albo lewy przycisk na ikonie na pasku otwiera panel
    na aktywnym monitorze. Użytkownik może wkleić inny adres, sprawdzić
    dostępne ścieżki, wybrać język i uruchomić pobieranie. Enter zatwierdza,
    Esc zamyka panel bez anulowania pracy. Akcja anulowania jest jawna.
-3. **Pasek**. Ikona zawsze widoczna. Lewy przycisk uruchamia Quick Copy,
-   prawy otwiera panel. Podczas pracy kliknięcie pokazuje szczegóły.
+3. **Pasek**. Ikona zawsze widoczna. Lewy przycisk otwiera panel,
+   prawy uruchamia Quick Copy. Podczas pracy kliknięcie pokazuje szczegóły.
 4. **Historia**. Panel pokazuje tytuł, kanał, język i datę. Można skopiować
    wynik ponownie bez sieci, zapisać go jako plik .md, usunąć wpis lub
    wyczyścić historię. Konfigurowalny limit to domyślnie 20 wyników lokalnie, z możliwością
