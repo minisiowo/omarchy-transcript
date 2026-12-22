@@ -8,7 +8,7 @@ Copy YouTube captions as Markdown from the Omarchy bar. Each transcript includes
 
 **Left-click** the icon to choose a subtitle track, export a Markdown file or revisit a video. The play button opens the original video in your browser.
 
-![Omarchy Transcript showing the URL field and two sample history entries](docs/panel.png)
+![Omarchy Transcript showing the URL field and two sample history entries](preview.png)
 
 ## Install
 
