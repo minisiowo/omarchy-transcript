@@ -1,0 +1,54 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Validate manifest, translations, and scripts
+        run: |
+          python3 -m py_compile transcript.py
+          bash -n launcher/install-launcher.sh
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+          for key in ("id", "name", "version", "author", "license", "entryPoints"):
+              assert key in manifest, f"manifest.json missing {key}"
+
+          en = json.loads(Path("i18n/en.json").read_text(encoding="utf-8"))
+          pl = json.loads(Path("i18n/pl.json").read_text(encoding="utf-8"))
+          en_keys = set(en.keys())
+          pl_keys = set(pl.keys())
+          assert en_keys == pl_keys, f"i18n key mismatch: only in en={en_keys - pl_keys}, only in pl={pl_keys - en_keys}"
+          print(f"Validated manifest.json and {len(en_keys)} i18n keys.")
+          PY
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests
+
+      - name: Run Node logic tests
+        run: node --test tests/*.mjs

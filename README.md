@@ -1,119 +1,131 @@
 # Omarchy Transcript
 
-Native Omarchy shell plugin (`io.github.minisiowo.transcript`) for copying YouTube transcripts as clean Markdown from the status bar, keyboard shortcuts, or app launcher.
+Copy YouTube captions as Markdown from the Omarchy bar. Each transcript includes the title, channel, source link, language and duration.
 
-## Features
+1. Copy a YouTube link.
+2. **Right-click** the captions icon on the bar.
+3. When the notification appears, paste the transcript into your notes or chat.
 
-- **Quick Copy**: Reads a YouTube URL from your Wayland clipboard once, fetches subtitles according to your language preference order, copies clean Markdown to the clipboard, and confirms with a desktop notification—without opening the panel.
-- **Interactive Panel**: Opens on the active monitor with full keyboard support (`Enter` submits, `Esc` closes without canceling a running fetch, explicit **Cancel** stops active work). Inspect available subtitle tracks, choose a specific track, and manage saved history.
-- **Always-Visible Bar Icon**:
-  - **Left click**: Toggles the Transcript panel.
-  - **Right click**: Runs Quick Copy (or opens the panel with active job details while fetching / when manual copy is waiting).
-- **Local History & Markdown Export**: Keeps the last 20 transcripts locally by default (configurable; set to `0` to disable saving). Open the original video on YouTube directly from each history row, re-copy offline, export to `.md` with explicit path selection and overwrite confirmation, delete single entries, or clear all history (which also clears the latest cached transcript). Even with history disabled, the latest result remains available for manual copy/export until replaced or cleared.
-- **Live Localization**: Ships with English (`en`) and Polish (`pl`) translations that follow Omarchy's language setting live.
+**Left-click** the icon to choose a subtitle track, export a Markdown file or revisit a video. The play button opens the original video in your browser.
 
-## Dependencies
+![Omarchy Transcript showing the URL field and two sample history entries](docs/panel.png)
 
-Install the following system tools before using the plugin:
+## Install
 
-- **Python 3** (`python3`, standard library only—no virtualenv required)
-- **yt-dlp** (`yt-dlp` CLI available on `PATH`)
-- **wl-clipboard** (`wl-paste` and `wl-copy` for Wayland clipboard access)
-- **Omarchy shell** (`omarchy-shell`, `omarchy-notification-send`)
-
-On Arch Linux / Omarchy:
+You need the Omarchy shell with plugin support, Python 3, a recent `yt-dlp` and `wl-clipboard`. The plugin uses the system Python standard library. On Omarchy, install any missing dependencies and enable the plugin with
 
 ```bash
 sudo pacman -S --needed python yt-dlp wl-clipboard
+omarchy plugin add https://github.com/minisiowo/omarchy-transcript --enable
 ```
 
-## Installation
-
-Install from a local Git checkout (must contain committed plugin files):
+If the icon does not appear on the bar right away, place it explicitly:
 
 ```bash
-omarchy plugin add /path/to/omarchy-transcript --enable
 omarchy bar put io.github.minisiowo.transcript --section right
 ```
 
-For live local development (including uncommitted edits), symlink the repository into Omarchy's plugin directory instead:
+## Optional Launcher Entry
 
-```bash
-mkdir -p ~/.config/omarchy/plugins
-ln -s /path/to/omarchy-transcript ~/.config/omarchy/plugins/io.github.minisiowo.transcript
-omarchy-shell shell rescanPlugins
-omarchy plugin enable io.github.minisiowo.transcript
-omarchy bar put io.github.minisiowo.transcript --section right
-```
-
-Note: `omarchy plugin add` validates the git URL with `omarchy-git-url-check` (allowing local paths, `file://`, `https://`, and `ssh://`, while refusing git options and transport helpers) and clones committed files only.
-
-To update or remove a git-installed plugin later:
-
-```bash
-omarchy plugin update io.github.minisiowo.transcript
-omarchy plugin remove io.github.minisiowo.transcript
-```
-
-## Launcher Entry (Optional)
-
-Installing a shell plugin does not automatically register a desktop launcher entry. To add **Transcript — Quick Copy** and its application icon to your launcher (and remove any legacy **Transcript** panel entry from earlier versions), run the included helper from the installed plugin directory:
+To add **Transcript — Quick Copy** to the app launcher, run the bundled installer.
 
 ```bash
 ~/.config/omarchy/plugins/io.github.minisiowo.transcript/launcher/install-launcher.sh
 ```
 
-To remove the launcher entry and icon:
+Run the installer again after updating if the launcher entry or icon changes.
 
-```bash
-~/.config/omarchy/plugins/io.github.minisiowo.transcript/launcher/install-launcher.sh --remove
-```
+## Keyboard Shortcuts & IPC
 
-## Keyboard Shortcuts (Hyprland)
-
-Add keybindings to `~/.config/hypr/bindings.lua` using `omarchy-shell` IPC:
+Set Quick Copy from the gear menu in the panel. For manual setup, these example bindings go in `~/.config/hypr/bindings.lua`. Check for conflicts with `omarchy menu keybindings --print` first and skip any binding already configured.
 
 ```lua
 o.bind("SUPER + SHIFT + Y", "Transcript Quick Copy", "omarchy-shell io.github.minisiowo.transcript.service quick")
 o.bind("SUPER + ALT + Y", "Transcript Panel", "omarchy-shell io.github.minisiowo.transcript.service toggle")
 ```
 
-You can also view and change the **Quick Copy** shortcut directly in the panel's **Settings** section (click the gear icon):
+The in-panel shortcut editor supports the following combinations.
 
-- Enter a chord using allowlisted modifiers (`SUPER`, `CTRL`, `ALT`, `SHIFT`) and a safe key (`A–Z`, `0–9`, `F1–F12`), e.g. `SUPER + SHIFT + Y`.
-- Nothing is modified until you explicitly click **Apply** (or press `Enter` in the shortcut field).
-- The backend updates only the exact `o.bind(..., "Transcript Quick Copy", "omarchy-shell io.github.minisiowo.transcript.service quick")` line in `~/.config/hypr/bindings.lua` (or appends it if absent), rejects custom/ambiguous entries, checks `hyprctl binds -j` for conflicts (including the panel shortcut), writes atomically with a `bindings.lua.omarchy-transcript.bak` backup, verifies `hyprctl reload`, `hyprctl configerrors -j`, and the active bind, and rolls back automatically on failure without clobbering concurrent edits.
+- Modifiers: `SUPER`, `CTRL`, `ALT`, `SHIFT` (at least one required)
+- Keys: `A–Z`, `0–9`, `F1–F12`
+- Changes are written only when you click **Apply** (or press `Enter`). The backend edits only the exact managed `o.bind(..., "Transcript Quick Copy", "omarchy-shell io.github.minisiowo.transcript.service quick")` line (or appends it if missing), checks `hyprctl binds -j` for conflicts, saves a `bindings.lua.omarchy-transcript.bak` backup, writes atomically, verifies `hyprctl reload` and `hyprctl configerrors -j`, and rolls back automatically if verification fails.
 
-Supported IPC methods on target `io.github.minisiowo.transcript.service`:
+IPC methods on `io.github.minisiowo.transcript.service`:
 
-- `quick` — Start Quick Copy (or open the panel if a fetch is already running)
+- `quick` — Start Quick Copy (opens the panel instead if a job is already running)
 - `toggle` / `open` / `close` — Control the panel on the focused monitor
 - `cancel` — Cancel an active fetch
-- `status` — Print current plugin state as JSON
+- `status` — Return current state as JSON
 
-## Configuration
+## Output Format
 
-Settings can be adjusted in the panel's **Settings** section (gear icon) or in Omarchy's bar widget settings:
+Quick Copy and manual fetches produce clean Markdown without timestamps:
 
-- **Preferred languages** (default: `original,en,pl`): Comma-separated order for Quick Copy. Within each language, creator-authored subtitles are preferred over auto-generated captions.
-- **Allow YouTube translations** (default: `false`): When enabled, YouTube auto-translated tracks are used only as a last-resort fallback in Quick Copy. Manual track selection in the panel always lets you pick any available track.
-- **History limit** (default: `20`, range `0–200`): Number of transcripts retained locally. Set to `0` to disable history saving.
+```markdown
+# Learn Python - Full Course for Beginners [Tutorial]
 
-Panel settings are stored in `~/.config/omarchy/transcript/config.json`.
+- Channel: freeCodeCamp.org
+- Source: https://www.youtube.com/watch?v=rfscVS0vtbw
+- Language: en
+- Duration: 4:26:52
+- Captions: Manual (original)
 
-## History, Privacy & Cookies
+## Transcript
 
-- **No background clipboard monitoring**: The clipboard is read only when you explicitly invoke Quick Copy or click Paste in the panel.
-- **Clipboard safety**: Errors, empty results, and canceled fetches never modify your clipboard. If you copy something else while a transcript is being fetched, the plugin leaves your clipboard untouched and offers the finished transcript for manual copy/export in the panel.
-- **Private local storage**: Saved history is stored under `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript` outside the plugin directory, and the latest result cache (`latest.json`) is stored under `${XDG_RUNTIME_DIR}/omarchy-transcript` (falling back to `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript/runtime`).
-- **Optional cookies**: The plugin never extracts browser credentials automatically (`--no-cookies-from-browser`). If you need cookies for age-restricted or member videos, place a Netscape-format `cookies.txt` outside the repository in one of the checked locations (in lookup order):
-  1. Path set in the `OMARCHY_TRANSCRIPT_COOKIES` environment variable
+[Caption text without timestamps]
+```
+
+The plugin uses existing captions. Videos without subtitles require a separate transcription tool.
+
+## Localization
+
+Ships with **English (`en`)** and **Polish (`pl`)** translations in `i18n/en.json` and `i18n/pl.json`, following Omarchy's language setting live.
+
+## Settings
+
+![Transcript settings](docs/settings.png)
+
+Settings are stored in `~/.config/omarchy/transcript/config.json` (falling back to bar widget defaults before a config file is written):
+
+- **Preferred languages** (default: `original,en,pl`): Comma-separated order for Quick Copy. Within each language, manual captions are preferred over auto-generated captions.
+- **Allow YouTube translations** (default: `false`): Enables YouTube auto-translated tracks as a last-resort fallback in Quick Copy. Manual track selection in the panel always lists available tracks.
+- **History limit** (default: `20`, UI/manifest range `0–200`): Number of transcripts kept locally. Set to `0` to stop adding entries. Clear previous entries first if you want to delete them. The latest result is still cached for manual copy or export.
+
+## Privacy & Cookies
+
+- **No background clipboard polling**: The clipboard is read only when you invoke an action — Quick Copy, clicking Paste, **and** starting a manual fetch from the panel. Manual fetches read the clipboard once before starting and once after finishing so your clipboard is left untouched if you copy something else while a fetch is running.
+- **Clipboard safety**: Empty transcripts are rejected. If the clipboard changed during a fetch, the finished transcript stays available in the panel for manual copy or `.md` export.
+- **Local storage**: Markdown exports are created with owner-only permissions. History is stored under `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript` with `0700` directories and `0600` files. The latest cached result (`latest.json`) lives in `${XDG_RUNTIME_DIR}/omarchy-transcript` (falling back to `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript/runtime`).
+- **Cookies**: The plugin does not extract cookies from a browser. Treat cookie files like passwords. Only use a dedicated copy, since `yt-dlp` can update the file. For age-restricted or member-only videos, you may place a Netscape-format `cookies.txt` outside the repository in the first matching location:
+  1. `OMARCHY_TRANSCRIPT_COOKIES` environment variable
   2. `${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-transcript/cookies.txt`
   3. `${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/transcript/cookies.txt`
   4. `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript/cookies.txt`
-- **Plain-text rendering**: All titles, channel names, track labels, and error messages are rendered as plain text (`Text.PlainText`) and sanitized before being passed to notifications or tooltips.
+- **Safe rendering**: Video titles, channel names, track labels, and errors are sanitized before being sent to notifications or tooltips.
 
-## Diagnostics & Troubleshooting
+## Fallback & Limits
+
+Subtitle download first requests the subtitle URL over HTTPS (restricted to `youtube.com`, `www.youtube.com`, `*.youtube.com`, and `*.googlevideo.com`). If that fails or returns empty data, it falls back to running `yt-dlp` directly (`--write-subs` / `--write-auto-subs`, `--sub-format json3/vtt`).
+
+Large videos can hit the 90-second job timeout, the 20 MiB metadata limit or the 10 MiB subtitle limit.
+
+## Update
+
+```bash
+omarchy plugin update io.github.minisiowo.transcript
+```
+
+If the old UI persists, wait for any active downloads to finish and run `omarchy restart shell`.
+
+## Uninstall
+
+1. If you added the launcher entry, run `~/.config/omarchy/plugins/io.github.minisiowo.transcript/launcher/install-launcher.sh --remove` first.
+2. Remove the Transcript Quick Copy and Transcript Panel bindings, if present, from `~/.config/hypr/bindings.lua`.
+3. Run `omarchy plugin remove io.github.minisiowo.transcript`.
+
+Removing the plugin leaves settings, history and exports on disk. For a full cleanup, review the storage paths above, `~/.config/omarchy/transcript`, and the shortcut backup in `~/.config/hypr`.
+
+## Troubleshooting
 
 Check live service state:
 
@@ -121,16 +133,32 @@ Check live service state:
 omarchy-shell io.github.minisiowo.transcript.service status
 ```
 
-Verify required CLI tools:
+Verify required tools:
 
 ```bash
 command -v python3 yt-dlp wl-paste wl-copy
 yt-dlp --version
 ```
 
-Validate the plugin manifest and render the bar widget:
+Validate the plugin manifest:
 
 ```bash
-omarchy plugin validate /path/to/omarchy-transcript
-omarchy agent look plugin /path/to/omarchy-transcript
+omarchy plugin validate ~/.config/omarchy/plugins/io.github.minisiowo.transcript
 ```
+
+Common issues:
+
+- **Sign-in or bot-check errors**: Supply an optional `cookies.txt` in one of the lookup paths above.
+- **No subtitles available**: Some videos have captions disabled or only auto-translations (enable **Allow YouTube translations** in Settings or pick a track manually in the panel).
+- **Clipboard changed during fetch**: The result is kept in the panel for manual copy or `.md` export.
+
+## Development & Tests
+
+All tests run offline without network access:
+
+```bash
+python3 -m unittest discover -s tests
+node --test tests/*.mjs
+```
+
+For planned features, see [ROADMAP.md](ROADMAP.md). Release notes are in [CHANGELOG.md](CHANGELOG.md). Licensed under the [MIT License](LICENSE).
