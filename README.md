@@ -78,6 +78,12 @@ o.bind("SUPER + SHIFT + Y", "Transcript Quick Copy", "omarchy-shell io.github.mi
 o.bind("SUPER + ALT + Y", "Transcript Panel", "omarchy-shell io.github.minisiowo.transcript.service toggle")
 ```
 
+You can also view and change the **Quick Copy** shortcut directly in the panel's **Settings** section (click the gear icon):
+
+- Enter a chord using allowlisted modifiers (`SUPER`, `CTRL`, `ALT`, `SHIFT`) and a safe key (`A–Z`, `0–9`, `F1–F12`), e.g. `SUPER + SHIFT + Y`.
+- Nothing is modified until you explicitly click **Apply** (or press `Enter` in the shortcut field).
+- The backend updates only the exact `o.bind(..., "Transcript Quick Copy", "omarchy-shell io.github.minisiowo.transcript.service quick")` line in `~/.config/hypr/bindings.lua` (or appends it if absent), rejects custom/ambiguous entries, checks `hyprctl binds -j` for conflicts (including the panel shortcut), writes atomically with a `bindings.lua.omarchy-transcript.bak` backup, verifies `hyprctl reload`, `hyprctl configerrors -j`, and the active bind, and rolls back automatically on failure without clobbering concurrent edits.
+
 Supported IPC methods on target `io.github.minisiowo.transcript.service`:
 
 - `quick` — Start Quick Copy (or open the panel if a fetch is already running)

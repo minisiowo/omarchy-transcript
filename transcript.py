@@ -69,7 +69,28 @@ VALID_ACTIONS = {
     "clear",
     "export",
     "paste",
+    "shortcutGet",
+    "shortcutSet",
 }
+
+QUICK_COPY_DESCRIPTION = "Transcript Quick Copy"
+QUICK_COPY_COMMAND = "omarchy-shell io.github.minisiowo.transcript.service quick"
+QUICK_COPY_BIND_RE = re.compile(
+    r'^(?P<indent>[ \t]*)o\.bind\("(?P<chord>[^"\r\n]+)",\s*'
+    r'"Transcript Quick Copy",\s*'
+    r'"omarchy-shell io\.github\.minisiowo\.transcript\.service quick"\)'
+    r'(?P<trailing>[ \t]*)(?P<eol>\r?\n|\Z)'
+)
+SHORTCUT_MOD_MASKS = {
+    "SUPER": 64,
+    "CTRL": 4,
+    "ALT": 8,
+    "SHIFT": 1,
+}
+SHORTCUT_MOD_ORDER = ("SUPER", "CTRL", "ALT", "SHIFT")
+SHORTCUT_KEY_RE = re.compile(r"^(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))$")
+SHORTCUT_MAX_LENGTH = 64
+HYPRCTL_TIMEOUT_SECONDS = 5
 
 
 class BackendError(Exception):
@@ -1224,6 +1245,447 @@ class YtDlpClient:
 
 
 # ---------------------------------------------------------------------------
+# Hyprland Quick Copy shortcut management
+# ---------------------------------------------------------------------------
+
+
+class ShortcutConflictError(BackendError):
+    """Raised when a requested shortcut conflicts with an existing Hyprland bind."""
+
+
+def bindings_lua_path() -> Path:
+    xdg_config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg_config) / "hypr" / "bindings.lua"
+
+
+def parse_shortcut_chord(raw: Any) -> tuple[str, int, str]:
+    """Validate and canonicalize a shortcut chord.
+
+    Returns (canonical_chord, modmask, key). Strictly allowlists modifiers
+    (SUPER, CTRL, ALT, SHIFT) and keys (A-Z, 0-9, F1-F12). Requires at least
+    one modifier.
+    """
+    if not isinstance(raw, str):
+        raise BackendError("Shortcut must be a string (e.g. SUPER + SHIFT + Y)")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise BackendError("Shortcut contains invalid characters")
+    text = raw.strip()
+    if not text or len(text) > SHORTCUT_MAX_LENGTH:
+        raise BackendError("Shortcut must be like SUPER + SHIFT + Y")
+    if any(ch in text for ch in ('"', "'", "\\", ";", "(", ")", "{", "}", ",", "\n", "\r")):
+        raise BackendError("Shortcut contains unsupported characters")
+
+    parts = [part.strip() for part in text.split("+")]
+    if len(parts) < 2 or any(not part for part in parts):
+        raise BackendError("Use at least one modifier and one key (e.g. SUPER + SHIFT + Y)")
+
+    raw_mods = parts[:-1]
+    raw_key = parts[-1].upper()
+
+    mods: list[str] = []
+    seen: set[str] = set()
+    for mod in raw_mods:
+        upper = mod.upper()
+        if upper not in SHORTCUT_MOD_MASKS:
+            raise BackendError(
+                f"Unsupported modifier '{mod}'. Allowed: SUPER, CTRL, ALT, SHIFT"
+            )
+        if upper in seen:
+            raise BackendError(f"Duplicate modifier '{upper}' in shortcut")
+        seen.add(upper)
+        mods.append(upper)
+
+    if not SHORTCUT_KEY_RE.fullmatch(raw_key):
+        raise BackendError(
+            f"Unsupported key '{parts[-1]}'. Allowed: A-Z, 0-9, F1-F12"
+        )
+
+    ordered_mods = [m for m in SHORTCUT_MOD_ORDER if m in seen]
+    modmask = 0
+    for m in ordered_mods:
+        modmask |= SHORTCUT_MOD_MASKS[m]
+
+    canonical = " + ".join([*ordered_mods, raw_key])
+    return canonical, modmask, raw_key
+
+
+def _modmask_to_chord(modmask: int, key: str) -> str:
+    parts = [m for m in SHORTCUT_MOD_ORDER if modmask & SHORTCUT_MOD_MASKS[m]]
+    parts.append(key.upper())
+    return " + ".join(parts)
+
+
+def _run_hyprctl(args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            ["hyprctl", *args],
+            capture_output=True,
+            timeout=HYPRCTL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise BackendError("hyprctl is not available") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise BackendError("hyprctl command timed out") from exc
+
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        detail = stderr or stdout.strip() or f"exit code {proc.returncode}"
+        raise BackendError(f"hyprctl {' '.join(args)} failed: {detail}")
+    return stdout
+
+
+def _hyprctl_binds() -> list[dict[str, Any]]:
+    raw = _run_hyprctl(["binds", "-j"])
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BackendError("Failed to parse hyprctl binds -j output") from exc
+    if not isinstance(data, list):
+        raise BackendError("Unexpected hyprctl binds -j output")
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _hyprctl_configerrors() -> list[str]:
+    raw = _run_hyprctl(["configerrors", "-j"])
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BackendError("Failed to parse hyprctl configerrors -j output") from exc
+    if not isinstance(data, list):
+        raise BackendError("Unexpected hyprctl configerrors -j output")
+    # Clean Hyprland configurations return [""]; ignore empty/whitespace entries.
+    return [
+        entry.strip()
+        for entry in data
+        if isinstance(entry, str) and entry.strip() != ""
+    ]
+
+
+def _is_self_quick_copy_bind(bind: dict[str, Any]) -> bool:
+    desc = str(bind.get("description") or "").strip()
+    arg = str(bind.get("arg") or "").strip()
+    if desc == QUICK_COPY_DESCRIPTION:
+        return True
+    if arg == QUICK_COPY_COMMAND:
+        return True
+    return False
+
+
+def _describe_bind(bind: dict[str, Any]) -> str:
+    desc = sanitize_single_line(bind.get("description"), "")
+    if desc:
+        return desc
+    dispatcher = sanitize_single_line(bind.get("dispatcher"), "")
+    arg = sanitize_single_line(bind.get("arg"), "")
+    if dispatcher and arg:
+        return f"{dispatcher} {arg}"
+    return dispatcher or arg or "another binding"
+
+
+def _find_bind_conflict(
+    binds: list[dict[str, Any]],
+    modmask: int,
+    key: str,
+) -> dict[str, Any] | None:
+    target_key = key.upper()
+    for bind in binds:
+        if _is_self_quick_copy_bind(bind):
+            continue
+        keycode = bind.get("keycode", 0)
+        if not isinstance(keycode, int) or keycode != 0:
+            continue
+        bind_mod = bind.get("modmask", 0)
+        bind_key = str(bind.get("key") or "").upper()
+        if bind_mod == modmask and bind_key == target_key:
+            return bind
+    return None
+
+
+def _find_active_quick_copy_bind(binds: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for bind in binds:
+        desc = str(bind.get("description") or "").strip()
+        keycode = bind.get("keycode", 0)
+        if desc == QUICK_COPY_DESCRIPTION and isinstance(keycode, int) and keycode == 0:
+            return bind
+    return None
+
+
+def _scan_bindings_lua(text: str) -> tuple[list[tuple[int, int, str]], list[int]]:
+    """Scan bindings.lua for managed and custom/unsupported Quick Copy lines.
+
+    Returns (exact_matches, custom_line_numbers), where exact_matches holds
+    (chord_start, chord_end, raw_chord) character offsets in `text`.
+    """
+    exact_matches: list[tuple[int, int, str]] = []
+    custom_lines: list[int] = []
+
+    offset = 0
+    for lineno, line in enumerate(text.splitlines(keepends=True), start=1):
+        stripped = line.lstrip(" \t")
+        if not stripped.startswith("--"):
+            mentions_target = (
+                QUICK_COPY_COMMAND in line or QUICK_COPY_DESCRIPTION in line
+            )
+            match = QUICK_COPY_BIND_RE.match(line)
+            if match:
+                exact_matches.append(
+                    (
+                        offset + match.start("chord"),
+                        offset + match.end("chord"),
+                        match.group("chord"),
+                    )
+                )
+            elif mentions_target:
+                custom_lines.append(lineno)
+        offset += len(line)
+
+    return exact_matches, custom_lines
+
+
+def _stat_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _format_bind_line(canonical_chord: str) -> str:
+    return f'o.bind("{canonical_chord}", "{QUICK_COPY_DESCRIPTION}", "{QUICK_COPY_COMMAND}")\n'
+
+
+def get_quick_copy_shortcut(path: Path | None = None) -> dict[str, Any]:
+    target = path or bindings_lua_path()
+    configured = False
+    chord = ""
+    custom = False
+    warning = ""
+
+    if target.is_file():
+        try:
+            raw_bytes = target.read_bytes()
+            text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            custom = True
+            warning = "Failed to read bindings.lua as UTF-8."
+        else:
+            exact_matches, custom_lines = _scan_bindings_lua(text)
+            if custom_lines:
+                custom = True
+                warning = (
+                    f"Unsupported custom Quick Copy binding on line {custom_lines[0]} "
+                    "in bindings.lua. Edit it manually."
+                )
+            elif len(exact_matches) > 1:
+                custom = True
+                warning = "Multiple Quick Copy bindings found in bindings.lua. Keep only one."
+            elif len(exact_matches) == 1:
+                _, _, raw_chord = exact_matches[0]
+                try:
+                    canonical, _, _ = parse_shortcut_chord(raw_chord)
+                    configured = True
+                    chord = canonical
+                except BackendError:
+                    custom = True
+                    warning = f"Unsupported Quick Copy chord in bindings.lua: {raw_chord}"
+
+    active = False
+    active_chord = ""
+    try:
+        binds = _hyprctl_binds()
+        active_bind = _find_active_quick_copy_bind(binds)
+        if active_bind is not None:
+            b_mod = active_bind.get("modmask", 0)
+            b_key = str(active_bind.get("key") or "")
+            if isinstance(b_mod, int) and b_key:
+                active = True
+                active_chord = _modmask_to_chord(b_mod, b_key)
+    except BackendError as exc:
+        if not warning:
+            warning = str(exc)
+
+    return {
+        "ok": True,
+        "configured": configured,
+        "chord": chord,
+        "active": active,
+        "activeChord": active_chord,
+        "custom": custom,
+        "error": warning,
+    }
+
+
+def _restore_file_or_unlink(
+    target: Path,
+    file_existed: bool,
+    original_bytes: bytes,
+    original_mode: int,
+    expected_new_bytes: bytes,
+) -> bool:
+    """Restore original file only if it still matches expected_new_bytes."""
+    try:
+        current = target.read_bytes()
+    except OSError:
+        return False
+    if current != expected_new_bytes:
+        return False
+    if file_existed:
+        _atomic_write_bytes(target, original_bytes, mode=original_mode)
+    else:
+        target.unlink(missing_ok=True)
+    return True
+
+
+def set_quick_copy_shortcut(raw_chord: Any, path: Path | None = None) -> dict[str, Any]:
+    canonical, modmask, key = parse_shortcut_chord(raw_chord)
+
+    binds = _hyprctl_binds()
+    conflict = _find_bind_conflict(binds, modmask, key)
+    if conflict is not None:
+        raise ShortcutConflictError(
+            f"Shortcut {canonical} is already bound to: {_describe_bind(conflict)}"
+        )
+
+    target = path or bindings_lua_path()
+    if not target.parent.is_dir():
+        raise BackendError(f"Hyprland config directory not found: {target.parent}")
+
+    if target.is_symlink():
+        raise BackendError("bindings.lua is a symbolic link. Edit the linked file manually.")
+    file_existed = target.exists()
+    original_sig: tuple[int, int, int] | None = None
+    original_bytes = b""
+    original_mode = 0o644
+
+    if file_existed:
+        try:
+            st = target.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise BackendError("bindings.lua is not a regular file")
+            original_sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+            original_mode = stat.S_IMODE(st.st_mode)
+            original_bytes = target.read_bytes()
+        except OSError as exc:
+            raise BackendError(f"Failed to read bindings.lua: {exc}") from exc
+
+        try:
+            text = original_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BackendError("bindings.lua is not valid UTF-8") from exc
+        if text.encode("utf-8") != original_bytes:
+            raise BackendError("bindings.lua encoding mismatch")
+    else:
+        text = ""
+
+    exact_matches, custom_lines = _scan_bindings_lua(text)
+    if custom_lines:
+        raise BackendError(
+            f"Unsupported custom Quick Copy binding on line {custom_lines[0]} "
+            "in bindings.lua. Edit it manually."
+        )
+    if len(exact_matches) > 1:
+        raise BackendError(
+            "Multiple Quick Copy bindings found in bindings.lua. Remove duplicates before editing."
+        )
+
+    if len(exact_matches) == 1:
+        start, end, _ = exact_matches[0]
+        new_text = text[:start] + canonical + text[end:]
+    else:
+        separator = ""
+        if text and not text.endswith("\n"):
+            separator = "\n"
+        new_text = text + separator + _format_bind_line(canonical)
+
+    new_bytes = new_text.encode("utf-8")
+
+    # No-op if the file already has this exact bind and it is already active.
+    if file_existed and new_bytes == original_bytes:
+        active_bind = _find_active_quick_copy_bind(binds)
+        if (
+            active_bind is not None
+            and active_bind.get("modmask") == modmask
+            and str(active_bind.get("key") or "").upper() == key
+        ):
+            return {
+                "ok": True,
+                "chord": canonical,
+                "changed": False,
+            }
+
+    # Check for concurrent edit before creating backup or replacing file.
+    if file_existed:
+        if _stat_signature(target) != original_sig or target.read_bytes() != original_bytes:
+            raise BackendError("bindings.lua changed externally; retry saving the shortcut")
+        backup_path = target.with_name(target.name + ".omarchy-transcript.bak")
+        _atomic_write_bytes(backup_path, original_bytes, mode=original_mode)
+    else:
+        if target.exists():
+            raise BackendError("bindings.lua was created externally; retry saving the shortcut")
+
+    # Write candidate to temp file in same directory, re-check, then atomic replace.
+    fd, tmp_name = tempfile.mkstemp(prefix=".bindings-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, original_mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(new_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if file_existed:
+            if _stat_signature(target) != original_sig or target.read_bytes() != original_bytes:
+                raise BackendError("bindings.lua changed externally; retry saving the shortcut")
+        elif target.exists():
+            raise BackendError("bindings.lua was created externally; retry saving the shortcut")
+
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    # Verify reload, configerrors, and active binding; roll back on any failure.
+    try:
+        _run_hyprctl(["reload"])
+        errors = _hyprctl_configerrors()
+        if errors:
+            raise BackendError(f"Hyprland config errors: {'; '.join(errors)}")
+        updated_binds = _hyprctl_binds()
+        active_bind = _find_active_quick_copy_bind(updated_binds)
+        if active_bind is None:
+            raise BackendError("Quick Copy binding did not become active after reload")
+        if (
+            active_bind.get("modmask") != modmask
+            or str(active_bind.get("key") or "").upper() != key
+        ):
+            raise BackendError("Active Quick Copy binding did not match requested shortcut")
+    except Exception as exc:
+        rolled_back = _restore_file_or_unlink(
+            target, file_existed, original_bytes, original_mode, new_bytes
+        )
+        if rolled_back:
+            try:
+                _run_hyprctl(["reload"])
+            except Exception:
+                pass
+            raise BackendError(f"{exc} (changes rolled back)") from exc
+        raise BackendError(
+            f"{exc} (could not roll back because bindings.lua changed externally)"
+        ) from exc
+
+    return {
+        "ok": True,
+        "chord": canonical,
+        "changed": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Request dispatcher
 # ---------------------------------------------------------------------------
 
@@ -1421,6 +1883,12 @@ def handle_request(
             client=client,
             storage=storage,
         )
+
+    if action == "shortcutGet":
+        return get_quick_copy_shortcut()
+
+    if action == "shortcutSet":
+        return set_quick_copy_shortcut(request.get("chord"))
 
     raise BackendError(f"Unknown action: {action!r}")
 

@@ -160,6 +160,33 @@ function formatHistoryDate(rawDate, locale) {
   return text
 }
 
+var SHORTCUT_MOD_ORDER = ["SUPER", "CTRL", "ALT", "SHIFT"]
+var SHORTCUT_KEY_RE = /^(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))$/
+
+function normalizeShortcutChord(raw) {
+  var rawStr = String(raw === undefined || raw === null ? "" : raw)
+  if (/[\u0000-\u001F\u007F"'\\;(){},\r\n]/.test(rawStr)) return ""
+  var text = rawStr.trim()
+  if (text === "" || text.length > 64) return ""
+  var parts = text.split("+")
+  if (parts.length < 2) return ""
+  var seen = {}
+  for (var i = 0; i < parts.length - 1; i++) {
+    var mod = parts[i].trim().toUpperCase()
+    if (SHORTCUT_MOD_ORDER.indexOf(mod) === -1) return ""
+    if (seen[mod]) return ""
+    seen[mod] = true
+  }
+  var key = parts[parts.length - 1].trim().toUpperCase()
+  if (!SHORTCUT_KEY_RE.test(key)) return ""
+  var out = []
+  for (var j = 0; j < SHORTCUT_MOD_ORDER.length; j++) {
+    if (seen[SHORTCUT_MOD_ORDER[j]]) out.push(SHORTCUT_MOD_ORDER[j])
+  }
+  out.push(key)
+  return out.join(" + ")
+}
+
 function scriptPathFromUrl(resolvedUrl) {
   var url = String(resolvedUrl || "")
   if (url.indexOf("file://") === 0) {

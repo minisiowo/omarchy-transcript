@@ -41,13 +41,22 @@ Item {
   property bool latestAvailable: false
   property string latestTitle: ""
 
-  // Auxiliary UI state (history / tracks / export).
+  // Auxiliary UI state (history / tracks / export / shortcut).
   property bool historyLoading: false
   property var historyItems: []
   property bool tracksLoading: false
   property string tracksUrl: ""
   property var tracks: []
   property bool exportBusy: false
+  property bool shortcutLoading: false
+  property bool shortcutSaving: false
+  property string shortcutChord: ""
+  property string shortcutActiveChord: ""
+  property bool shortcutConfigured: false
+  property bool shortcutActive: false
+  property bool shortcutCustom: false
+  property string shortcutFeedback: ""
+  property string shortcutFeedbackKind: "" // "" | "success" | "warning" | "error"
 
   property bool _jobCanceled: false
   property bool _jobTimedOut: false
@@ -343,6 +352,33 @@ Item {
     root._enqueueAux(req, 15000)
   }
 
+  function clearShortcutFeedback() {
+    root.shortcutFeedback = ""
+    root.shortcutFeedbackKind = ""
+  }
+
+  function loadShortcut() {
+    root.shortcutLoading = true
+    root._enqueueAux(root._baseRequest("shortcutGet"), 10000)
+  }
+
+  function saveShortcut(rawChord) {
+    var canonical = Logic.normalizeShortcutChord(rawChord)
+    if (canonical === "") {
+      root.shortcutFeedback = strings.t("settings.shortcut.invalid")
+      root.shortcutFeedbackKind = "error"
+      return false
+    }
+    root.shortcutSaving = true
+    root.shortcutFeedback = ""
+    root.shortcutFeedbackKind = ""
+    var req = root._baseRequest("shortcutSet")
+    req.chord = canonical
+    // Allow five bounded hyprctl calls including rollback.
+    root._enqueueAux(req, 35000)
+    return true
+  }
+
   function _enqueueAux(req, timeoutMs) {
     var queue = root._auxQueue.slice()
     queue.push({ req: req, timeoutMs: timeoutMs || 10000 })
@@ -388,10 +424,15 @@ Item {
     if (action === "history") root.historyLoading = false
     if (action === "tracks") root.tracksLoading = false
     if (action === "export") root.exportBusy = false
+    if (action === "shortcutGet") root.shortcutLoading = false
+    if (action === "shortcutSet") root.shortcutSaving = false
 
     if (root._auxTimedOut) {
       root._auxTimedOut = false
-      if (action !== "paste") {
+      if (action === "shortcutGet" || action === "shortcutSet") {
+        root.shortcutFeedback = strings.t("error.timeout")
+        root.shortcutFeedbackKind = "error"
+      } else if (action !== "paste") {
         root.lastError = strings.t("error.timeout")
         root.statusKind = "error"
       }
@@ -460,6 +501,40 @@ Item {
       } else {
         root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
         root.statusKind = "error"
+      }
+    } else if (action === "shortcutGet") {
+      if (res.ok === true) {
+        root.shortcutConfigured = res.configured === true
+        root.shortcutChord = Logic.safePlainText(res.chord, 64)
+        root.shortcutActive = res.active === true
+        root.shortcutActiveChord = Logic.safePlainText(res.activeChord, 64)
+        root.shortcutCustom = res.custom === true
+        var warning = Logic.safePlainText(res.error, 240)
+        if (warning !== "") {
+          root.shortcutFeedback = warning
+          root.shortcutFeedbackKind = "warning"
+        }
+      } else {
+        root.shortcutFeedback = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+        root.shortcutFeedbackKind = "error"
+      }
+    } else if (action === "shortcutSet") {
+      if (res.ok === true) {
+        var applied = Logic.safePlainText(res.chord, 64)
+        if (applied !== "") {
+          root.shortcutChord = applied
+          root.shortcutActiveChord = applied
+          root.shortcutConfigured = true
+          root.shortcutActive = true
+          root.shortcutCustom = false
+        }
+        root.shortcutFeedback = res.changed === false
+          ? strings.t("settings.shortcut.unchanged").arg(applied)
+          : strings.t("settings.shortcut.saved").arg(applied)
+        root.shortcutFeedbackKind = "success"
+      } else {
+        root.shortcutFeedback = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+        root.shortcutFeedbackKind = "error"
       }
     }
 

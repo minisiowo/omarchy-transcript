@@ -73,6 +73,23 @@ KeyboardPanel {
     languagesField.text = root.service.languages
     translationsSwitch.checked = root.service.translations
     limitField.text = String(root.service.historyLimit)
+    var currentChord = root.service.shortcutChord || root.service.shortcutActiveChord
+    if (currentChord !== "") {
+      shortcutField.text = currentChord
+    }
+  }
+
+  function _revealSettings() {
+    Qt.callLater(function() {
+      if (!root.open || !root.settingsExpanded) return
+      var maxY = Math.max(0, panelFlick.contentHeight - panelFlick.height)
+      panelFlick.contentY = Math.min(maxY, Math.max(0, settingsSection.y))
+    })
+  }
+
+  function _submitShortcut() {
+    if (!root.service || root.service.shortcutLoading || root.service.shortcutSaving || root.service.shortcutCustom) return
+    root.service.saveShortcut(shortcutField.text)
   }
 
   function _openExport(itemId, title) {
@@ -171,6 +188,19 @@ KeyboardPanel {
           root.confirmMode = ""
         }
       }
+
+      function onShortcutChordChanged() {
+        if (!root.service || shortcutField.activeFocus) return
+        var chord = root.service.shortcutChord || root.service.shortcutActiveChord
+        if (chord !== "") shortcutField.text = chord
+      }
+
+      function onShortcutActiveChordChanged() {
+        if (!root.service || shortcutField.activeFocus) return
+        if (root.service.shortcutChord === "" && root.service.shortcutActiveChord !== "") {
+          shortcutField.text = root.service.shortcutActiveChord
+        }
+      }
     }
 
     Keys.onPressed: function(event) {
@@ -247,7 +277,11 @@ KeyboardPanel {
                 onHovered: function(isHovered) { hoveredState = isHovered }
                 onClicked: {
                   root.settingsExpanded = !root.settingsExpanded
-                  if (root.settingsExpanded) root._syncSettingsFields()
+                  if (root.settingsExpanded) {
+                    root._syncSettingsFields()
+                    if (root.service) root.service.loadShortcut()
+                    root._revealSettings()
+                  }
                 }
 
                 FontMetrics {
@@ -972,6 +1006,7 @@ KeyboardPanel {
         }
 
         Column {
+          id: settingsSection
           width: parent.width
           visible: root.settingsExpanded
           spacing: root.controlGap
@@ -980,6 +1015,114 @@ KeyboardPanel {
             text: strings.t("section.settings")
             foreground: root.panelForeground
             fontFamily: root.panelFont
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.spacing.labelGap
+
+            RowLayout {
+              width: parent.width
+              spacing: root.controlGap
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
+                text: strings.t("settings.shortcut")
+                color: root.panelForeground
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                Layout.alignment: Qt.AlignVCenter
+                textFormat: Text.PlainText
+                text: {
+                  if (!root.service) return ""
+                  if (root.service.shortcutLoading) return strings.t("settings.shortcut.loading")
+                  var activeChord = root.service.shortcutActiveChord || root.service.shortcutChord
+                  return activeChord !== ""
+                    ? strings.t("settings.shortcut.current").arg(activeChord)
+                    : strings.t("settings.shortcut.notSet")
+                }
+                color: root.panelDim
+                font.family: root.panelFont
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            RowLayout {
+              width: parent.width
+              spacing: root.controlGap
+
+              TextField {
+                id: shortcutField
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
+                placeholderText: "SUPER + SHIFT + Y"
+                enabled: root.service !== null && !root.service.shortcutSaving && !root.service.shortcutCustom
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                font.family: root.panelFont
+                onAccepted: root._submitShortcut()
+                onTextChanged: {
+                  if (root.service && root.service.shortcutFeedback !== "" && shortcutField.activeFocus) {
+                    root.service.clearShortcutFeedback()
+                  }
+                }
+              }
+
+              Button {
+                Layout.preferredHeight: root.controlHeight
+                Layout.minimumHeight: root.controlHeight
+                Layout.alignment: Qt.AlignVCenter
+                text: root.service && root.service.shortcutSaving
+                  ? strings.t("settings.shortcut.applying")
+                  : strings.t("settings.shortcut.apply")
+                bordered: true
+                focusable: true
+                enabled: root.service !== null
+                  && !root.service.shortcutSaving
+                  && !root.service.shortcutLoading
+                  && !root.service.shortcutCustom
+                  && shortcutField.text.trim() !== ""
+                foreground: root.panelForeground
+                accent: root.panelAccent
+                fontFamily: root.panelFont
+                onClicked: root._submitShortcut()
+              }
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: strings.t("settings.shortcut.hint")
+              color: root.panelDim
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              width: parent.width
+              visible: root.service !== null && root.service.shortcutFeedback !== ""
+              textFormat: Text.PlainText
+              text: root.service ? root.service.shortcutFeedback : ""
+              color: {
+                if (!root.service) return root.panelDim
+                if (root.service.shortcutFeedbackKind === "error") return root.panelUrgent
+                if (root.service.shortcutFeedbackKind === "success") return root.panelAccent
+                return root.panelForeground
+              }
+              font.family: root.panelFont
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
           }
 
           Column {

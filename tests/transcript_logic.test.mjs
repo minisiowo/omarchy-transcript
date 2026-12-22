@@ -30,6 +30,7 @@ function loadLogic() {
     "sanitizeTracks",
     "suggestedExportFilename",
     "formatHistoryDate",
+    "normalizeShortcutChord",
     "scriptPathFromUrl"
   ]
   const factory = new Function(`${source}\nreturn { ${exportsList.join(", ")} };`)
@@ -123,5 +124,25 @@ test("history only opens validated video IDs supplied by the backend", () => {
   for (const video_id of [undefined, null, "", url, "short", "dQw4w9WgXcQ\n", 12345678901]) {
     const [item] = Logic.sanitizeHistoryItems([{id, url, video_id}])
     assert.equal(Logic.youtubeWatchUrl(item.video_id), "")
+  }
+})
+
+test("normalizeShortcutChord canonicalizes valid chords and rejects unsafe input", () => {
+  assert.equal(Logic.normalizeShortcutChord("shift+super+y"), "SUPER + SHIFT + Y")
+  assert.equal(Logic.normalizeShortcutChord("  ALT + ctrl + f9 "), "CTRL + ALT + F9")
+  assert.equal(Logic.normalizeShortcutChord("SUPER + 0"), "SUPER + 0")
+  assert.equal(Logic.normalizeShortcutChord("SUPER + F12"), "SUPER + F12")
+
+  for (const bad of [
+    "",
+    "Y",
+    "SUPER + ",
+    "SUPER + SUPER + Y",
+    "HYPER + Y",
+    "SUPER + F13",
+    'SUPER + Y", "x',
+    "SUPER + A + B"
+  ]) {
+    assert.equal(Logic.normalizeShortcutChord(bad), "", `expected reject for ${bad}`)
   }
 })
