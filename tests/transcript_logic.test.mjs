@@ -193,19 +193,27 @@ test("result context helpers detect and skip obsolete queued export, copy, and t
   assert.equal(Logic.shouldSkipQueuedTracks({ req: { action: "history" }, tracksRevision: 1 }, 2), false)
 })
 
-test("didResultStateChange detects latest or history item ID changes only", () => {
+test("didResultStateChange detects latestId or history item ID changes only", () => {
   const base = {
     latestAvailable: true,
+    latestId: "1734882859000_AAAAAAAAAAA_aaaaaa",
     latestTitle: "Video A",
     historyItems: [{ id: "id1", title: "Video A" }, { id: "id2", title: "Video B" }]
   }
   assert.equal(Logic.didResultStateChange(base, {
     latestAvailable: true,
+    latestId: "1734882859000_AAAAAAAAAAA_aaaaaa",
     latestTitle: "Video A",
     historyItems: [{ id: "id1", title: "Video A" }, { id: "id2", title: "Video B" }]
   }), false)
+  // Title-only change without latestId change does not trigger a state change.
+  assert.equal(Logic.didResultStateChange(base, { ...base, latestTitle: "Video Z" }), false)
+  // Different latestId with identical title DOES trigger a state change.
+  assert.equal(Logic.didResultStateChange(base, {
+    ...base,
+    latestId: "1734882859001_BBBBBBBBBBB_bbbbbb"
+  }), true)
   assert.equal(Logic.didResultStateChange(base, { ...base, latestAvailable: false }), true)
-  assert.equal(Logic.didResultStateChange(base, { ...base, latestTitle: "Video Z" }), true)
   assert.equal(Logic.didResultStateChange(base, { ...base, historyItems: [{ id: "id1" }] }), true)
   assert.equal(Logic.didResultStateChange(base, { ...base, historyItems: [{ id: "id2" }, { id: "id1" }] }), true)
 })
@@ -226,33 +234,60 @@ test("hasPendingStateSync detects in-flight or queued mutations and current-revi
   assert.equal(Logic.hasPendingStateSync(staleHist, [], 3), false)
 })
 
-test("planJobCompletion separates auto-copy from deferred manual-copy without conditional branches", () => {
+test("planJobCompletion separates auto-copy from deferred manual-copy using recordId", () => {
   assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: true, title: "Video A" }),
+    Logic.planJobCompletion({
+      ok: true,
+      copied: true,
+      id: "latest",
+      recordId: "1734882859000_AAAAAAAAAAA_aaaaaa",
+      title: "Video A"
+    }),
     {
       statusKind: "success",
       notifyKind: "copied",
       notifyTitle: "Video A",
       startSuccessTimer: true,
       pendingManualCopy: false,
-      pendingManualCopyTitle: ""
+      pendingManualCopyId: ""
     }
   )
 
+  // Uses recordId when id is "latest" (limit === 0).
   assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: false, title: "Video B" }),
+    Logic.planJobCompletion({
+      ok: true,
+      copied: false,
+      id: "latest",
+      recordId: "1734882859001_BBBBBBBBBBB_bbbbbb",
+      title: "Video B"
+    }),
     {
       statusKind: "idle",
       notifyKind: "",
       notifyTitle: "",
       startSuccessTimer: false,
       pendingManualCopy: true,
-      pendingManualCopyTitle: "Video B"
+      pendingManualCopyId: "1734882859001_BBBBBBBBBBB_bbbbbb"
     }
+  )
+
+  // Falls back to non-"latest" id if recordId is omitted, and ignores bare "latest".
+  assert.equal(
+    Logic.planJobCompletion({ ok: true, copied: false, id: "1734882859002_CCCCCCCCCCC_cccccc" }).pendingManualCopyId,
+    "1734882859002_CCCCCCCCCCC_cccccc"
+  )
+  assert.equal(
+    Logic.planJobCompletion({ ok: true, copied: false, id: "latest" }).pendingManualCopyId,
+    ""
   )
 })
 
-test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, and manualCopy", () => {
+test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, latestId, and manualCopy", () => {
+  const idA = "1734882859000_AAAAAAAAAAA_aaaaaa"
+  const idB = "1734882859001_BBBBBBBBBBB_bbbbbb"
+  const idZ = "1734882859002_ZZZZZZZZZZZ_zzzzzz"
+
   // Stale revision is ignored and does not clear pendingManualCopy.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
@@ -261,12 +296,13 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 5,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "idle",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 3 },
-      { ok: true, items: [], latestAvailable: false, latestTitle: "" }
+      { ok: true, items: [], latestAvailable: false, latestTitle: "", latestId: "" }
     ),
     { apply: false, clearPendingManualCopy: false }
   )
@@ -279,9 +315,10 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 5,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "idle",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 4 },
       { ok: false, error: "locked" }
@@ -298,18 +335,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "idle",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 5 },
-      { ok: true, items: [], latestAvailable: false, latestTitle: "" }
+      { ok: true, items: [], latestAvailable: false, latestTitle: "", latestId: "" }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: false,
       latestTitle: "",
+      latestId: "",
       statusKind: "idle",
       latestCleared: false,
       notifyManualCopy: false,
@@ -317,7 +356,7 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // Storage confirms latest record is still that job's result ->
+  // Storage confirms latest record id still matches that job's result ->
   // promotes idle -> manualCopy even when historyLimit === 0.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
@@ -326,18 +365,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "idle",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 5 },
-      { ok: true, items: [{ id: "ignored_at_0", title: "X" }], latestAvailable: true, latestTitle: "Video B" }
+      { ok: true, items: [{ id: "ignored_at_0", title: "X" }], latestAvailable: true, latestTitle: "Video B", latestId: idB }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: true,
       latestTitle: "Video B",
+      latestId: idB,
       statusKind: "manualCopy",
       latestCleared: false,
       notifyManualCopy: true,
@@ -345,7 +386,8 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // External replacement of latest.json with a different title does not promote manualCopy for B.
+  // External replacement of latest.json with a DIFFERENT id (even with the SAME title!)
+  // does NOT promote manualCopy for B.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
       {
@@ -353,18 +395,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "idle",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 5 },
-      { ok: true, items: [], latestAvailable: true, latestTitle: "Video Z" }
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B", latestId: idZ }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: true,
-      latestTitle: "Video Z",
+      latestTitle: "Video B",
+      latestId: idZ,
       statusKind: "idle",
       latestCleared: false,
       notifyManualCopy: false,
@@ -372,8 +416,8 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // Existing manualCopy banner is kept when latest record still matches (e.g., non-latest deleted),
-  // and cleared if latest record was replaced externally.
+  // Existing manualCopy banner is kept when latestId still matches (e.g., non-latest deleted),
+  // and cleared if latestId changed (even when title is identical!).
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
       {
@@ -381,18 +425,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 5,
         latestAvailable: true,
         latestTitle: "Video B",
+        latestId: idB,
         statusKind: "manualCopy",
         pendingManualCopy: false,
-        pendingManualCopyTitle: ""
+        pendingManualCopyId: ""
       },
       { historyRevision: 6 },
-      { ok: true, items: [{ id: "1734882859000_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B" }], latestAvailable: true, latestTitle: "Video B" }
+      { ok: true, items: [{ id: idB, video_id: "BBBBBBBBBBB", title: "Video B" }], latestAvailable: true, latestTitle: "Video B", latestId: idB }
     ),
     {
       apply: true,
-      items: [{ id: "1734882859000_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B", channel: "", language: "", date: "" }],
+      items: [{ id: idB, video_id: "BBBBBBBBBBB", title: "Video B", channel: "", language: "", date: "" }],
       latestAvailable: true,
       latestTitle: "Video B",
+      latestId: idB,
       statusKind: "manualCopy",
       latestCleared: false,
       notifyManualCopy: false,
@@ -407,18 +453,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 5,
         latestAvailable: true,
         latestTitle: "Video B",
+        latestId: idB,
         statusKind: "manualCopy",
         pendingManualCopy: false,
-        pendingManualCopyTitle: ""
+        pendingManualCopyId: ""
       },
       { historyRevision: 7 },
-      { ok: true, items: [], latestAvailable: true, latestTitle: "Video Z" }
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B", latestId: idZ }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: true,
-      latestTitle: "Video Z",
+      latestTitle: "Video B",
+      latestId: idZ,
       statusKind: "idle",
       latestCleared: false,
       notifyManualCopy: false,
@@ -426,7 +474,7 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // Failed delete("latest") when latest.json is already gone: clears latestAvailable and emits latestCleared,
+  // Failed delete("latest") when latest.json is already gone: clears latestAvailable/latestId and emits latestCleared,
   // while preserving statusKind === "error".
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
@@ -435,18 +483,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: true,
         latestTitle: "Stale Title",
+        latestId: idA,
         statusKind: "error",
         pendingManualCopy: false,
-        pendingManualCopyTitle: ""
+        pendingManualCopyId: ""
       },
       { historyRevision: 8 },
-      { ok: true, items: [], latestAvailable: false, latestTitle: "" }
+      { ok: true, items: [], latestAvailable: false, latestTitle: "", latestId: "" }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: false,
       latestTitle: "",
+      latestId: "",
       statusKind: "error",
       latestCleared: true,
       notifyManualCopy: false,
@@ -463,25 +513,28 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 1,
         latestAvailable: true,
         latestTitle: "Video A",
+        latestId: idA,
         statusKind,
         pendingManualCopy: false,
-        pendingManualCopyTitle: ""
+        pendingManualCopyId: ""
       },
       { historyRevision: 9 },
       {
         ok: true,
         items: [
-          { id: "1734882859001_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B" },
-          { id: "1734882859000_AAAAAAAAAAA_abcdef", video_id: "AAAAAAAAAAA", title: "Video A" }
+          { id: idB, video_id: "BBBBBBBBBBB", title: "Video B" },
+          { id: idA, video_id: "AAAAAAAAAAA", title: "Video A" }
         ],
         latestAvailable: true,
-        latestTitle: "Video B"
+        latestTitle: "Video B",
+        latestId: idB
       }
     )
     assert.equal(res.apply, true)
     assert.deepEqual(res.items.map((x) => x.title), ["Video B"])
     assert.equal(res.latestAvailable, true)
     assert.equal(res.latestTitle, "Video B")
+    assert.equal(res.latestId, idB)
     assert.equal(res.statusKind, statusKind)
   }
 
@@ -493,18 +546,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 5,
         latestAvailable: true,
         latestTitle: "Gone",
+        latestId: idA,
         statusKind: "manualCopy",
         pendingManualCopy: false,
-        pendingManualCopyTitle: ""
+        pendingManualCopyId: ""
       },
       { historyRevision: 10 },
-      { ok: true, items: [], latestAvailable: false, latestTitle: "" }
+      { ok: true, items: [], latestAvailable: false, latestTitle: "", latestId: "" }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: false,
       latestTitle: "",
+      latestId: "",
       statusKind: "idle",
       latestCleared: true,
       notifyManualCopy: false,
@@ -521,18 +576,20 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind: "error",
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 11 },
-      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B" }
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B", latestId: idB }
     ),
     {
       apply: true,
       items: [],
       latestAvailable: true,
       latestTitle: "Video B",
+      latestId: idB,
       statusKind: "manualCopy",
       latestCleared: false,
       notifyManualCopy: true,
@@ -548,12 +605,13 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         historyLimit: 0,
         latestAvailable: false,
         latestTitle: "",
+        latestId: "",
         statusKind,
         pendingManualCopy: true,
-        pendingManualCopyTitle: "Video B"
+        pendingManualCopyId: idB
       },
       { historyRevision: 12 },
-      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B" }
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B", latestId: idB }
     )
     assert.equal(res.statusKind, statusKind)
     assert.equal(res.notifyManualCopy, false)

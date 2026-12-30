@@ -432,13 +432,21 @@ class TestBackendActionsAndStorage(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertFalse(res["copied"])
         self.assertEqual(res["id"], "latest")
+        self.assertTrue(res["recordId"])
+        self.assertNotEqual(res["recordId"], "latest")
         self.assertEqual(cb.text, "changed clip")
 
         # History disabled -> empty history, but 'latest' works for copy & export
         hist = transcript.handle_request({"action": "history"}, clipboard=cb, storage=self.storage)
         self.assertEqual(
             hist,
-            {"ok": True, "items": [], "latestAvailable": True, "latestTitle": "Demo Talk"},
+            {
+                "ok": True,
+                "items": [],
+                "latestAvailable": True,
+                "latestTitle": "Demo Talk",
+                "latestId": res["recordId"],
+            },
         )
 
         copy_res = transcript.handle_request({"action": "copy", "id": "latest"}, clipboard=cb, storage=self.storage)
@@ -503,7 +511,7 @@ class TestBackendActionsAndStorage(unittest.TestCase):
         hist3 = transcript.handle_request({"action": "history"}, clipboard=cb, storage=self.storage)
         self.assertEqual(
             hist3,
-            {"ok": True, "items": [], "latestAvailable": False, "latestTitle": ""},
+            {"ok": True, "items": [], "latestAvailable": False, "latestTitle": "", "latestId": ""},
         )
         with self.assertRaises(transcript.BackendError):
             transcript.handle_request({"action": "copy", "id": "latest"}, clipboard=cb, storage=self.storage)
@@ -928,6 +936,330 @@ class TestSubprocessAndCliContract(unittest.TestCase):
         bad_payload = json.loads(bad_proc.stdout.decode("utf-8"))
         self.assertFalse(bad_payload["ok"])
         self.assertIn("Invalid JSON", bad_payload["error"])
+
+
+class TestExpectedIdAndClearCutoff(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.storage = transcript.Storage(
+            data_dir=self.root / "data",
+            runtime_dir=self.root / "runtime",
+            config_dir=self.root / "config",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _record(entry_id: str, title: str, body: str | None = None) -> dict:
+        text = body if body is not None else f"Body for {title}"
+        return {
+            "id": entry_id,
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": title,
+            "channel": "Channel",
+            "language": "en",
+            "duration": "1:00",
+            "captions": "Manual (original)",
+            "date": "2026-01-01T00:00:00Z",
+            "segments": [{"start_ms": 0, "duration_ms": 1000, "text": text}],
+            "markdown": f"# {title}\n\n## Transcript\n\n{text}\n",
+        }
+
+    def test_expected_id_validation(self) -> None:
+        id_a = "1700000000001_dQw4w9WgXcQ_aaaaaa"
+        self.storage.save_result(self._record(id_a, "Video A"), limit=0)
+        export_path = self.root / "out.md"
+        cb = FakeClipboard("initial")
+
+        invalid_values: list = [
+            None,
+            "",
+            "latest",
+            "../index",
+            f"{id_a}\n",
+            "a" * 65,
+            12345,
+            True,
+            [],
+            {},
+        ]
+        for bad in invalid_values:
+            with self.subTest(expectedId=bad):
+                with self.assertRaises(transcript.BackendError):
+                    transcript.handle_request(
+                        {"action": "copy", "id": "latest", "expectedId": bad},
+                        clipboard=cb,
+                        storage=self.storage,
+                    )
+                with self.assertRaises(transcript.BackendError):
+                    transcript.handle_request(
+                        {"action": "export", "id": "latest", "path": str(export_path), "expectedId": bad},
+                        clipboard=cb,
+                        storage=self.storage,
+                    )
+                with self.assertRaises(transcript.BackendError):
+                    transcript.handle_request(
+                        {"action": "delete", "id": "latest", "expectedId": bad},
+                        clipboard=cb,
+                        storage=self.storage,
+                    )
+        self.assertEqual(cb.writes, [])
+        self.assertFalse(export_path.exists())
+        self.assertTrue(self.storage.latest_path.is_file())
+
+    def test_copy_latest_expected_id_match_mismatch_missing(self) -> None:
+        id_a = "1700000000001_dQw4w9WgXcQ_aaaaaa"
+        id_b = "1700000000002_dQw4w9WgXcQ_bbbbbb"
+        cb = FakeClipboard("untouched")
+
+        # Missing latest.json
+        with self.assertRaises(transcript.BackendError) as ctx_missing:
+            transcript.handle_request(
+                {"action": "copy", "id": "latest", "expectedId": id_a},
+                clipboard=cb,
+                storage=self.storage,
+            )
+        self.assertIn("not found", str(ctx_missing.exception).lower())
+        self.assertEqual(cb.writes, [])
+        self.assertEqual(cb.text, "untouched")
+
+        # Match copies exact content
+        self.storage.save_result(self._record(id_a, "Video A", "Alpha text"), limit=0)
+        res = transcript.handle_request(
+            {"action": "copy", "id": "latest", "expectedId": id_a},
+            clipboard=cb,
+            storage=self.storage,
+        )
+        self.assertEqual(res, {"ok": True, "copied": True})
+        self.assertIn("Alpha text", cb.text)
+
+        # Mismatch after replacement raises LatestChangedError and leaves clipboard untouched
+        self.storage.save_result(self._record(id_b, "Video B", "Beta text"), limit=0)
+        cb.text = "user clipboard"
+        cb.writes.clear()
+        with self.assertRaises(transcript.LatestChangedError) as ctx_mismatch:
+            transcript.handle_request(
+                {"action": "copy", "id": "latest", "expectedId": id_a},
+                clipboard=cb,
+                storage=self.storage,
+            )
+        self.assertIn("changed", str(ctx_mismatch.exception).lower())
+        self.assertEqual(cb.writes, [])
+        self.assertEqual(cb.text, "user clipboard")
+
+    def test_export_latest_expected_id_match_mismatch_missing_and_verified_content(self) -> None:
+        id_a = "1700000000001_dQw4w9WgXcQ_aaaaaa"
+        id_b = "1700000000002_dQw4w9WgXcQ_bbbbbb"
+        target = self.root / "Video A.md"
+        target.write_text("ORIGINAL FILE\n", encoding="utf-8")
+
+        # Missing latest.json
+        with self.assertRaises(transcript.BackendError) as ctx_missing:
+            transcript.handle_request(
+                {"action": "export", "id": "latest", "expectedId": id_a, "path": str(target), "overwrite": True},
+                storage=self.storage,
+            )
+        self.assertIn("not found", str(ctx_missing.exception).lower())
+        self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL FILE\n")
+
+        # Mismatch does NOT overwrite existing file
+        self.storage.save_result(self._record(id_b, "Video B", "Beta text"), limit=0)
+        with self.assertRaises(transcript.LatestChangedError):
+            transcript.handle_request(
+                {"action": "export", "id": "latest", "expectedId": id_a, "path": str(target), "overwrite": True},
+                storage=self.storage,
+            )
+        self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL FILE\n")
+
+        # Match writes verified content; even if latest.json changes right after load_entry
+        # returns, the exact verified bytes from A are written.
+        self.storage.save_result(self._record(id_a, "Video A", "Alpha text"), limit=0)
+        real_export = transcript._atomic_export_bytes
+
+        def replace_latest_then_export(path: Path, data: bytes, overwrite: bool) -> None:
+            self.storage.save_result(self._record(id_b, "Video B", "Beta text"), limit=0)
+            real_export(path, data, overwrite=overwrite)
+
+        with mock.patch.object(transcript, "_atomic_export_bytes", side_effect=replace_latest_then_export):
+            res = transcript.handle_request(
+                {"action": "export", "id": "latest", "expectedId": id_a, "path": str(target), "overwrite": True},
+                storage=self.storage,
+            )
+        self.assertTrue(res["ok"])
+        exported = target.read_text(encoding="utf-8")
+        self.assertIn("Alpha text", exported)
+        self.assertNotIn("Beta text", exported)
+
+    def test_delete_latest_expected_id_match_mismatch_missing_and_corrupt(self) -> None:
+        id_a = "1700000000001_dQw4w9WgXcQ_aaaaaa"
+        id_b = "1700000000002_dQw4w9WgXcQ_bbbbbb"
+
+        # Missing latest.json
+        with self.assertRaises(transcript.BackendError) as ctx_missing:
+            transcript.handle_request(
+                {"action": "delete", "id": "latest", "expectedId": id_a},
+                storage=self.storage,
+            )
+        self.assertIn("not found", str(ctx_missing.exception).lower())
+
+        # Mismatch leaves latest.json intact
+        self.storage.save_result(self._record(id_b, "Video B"), limit=0)
+        with self.assertRaises(transcript.LatestChangedError):
+            transcript.handle_request(
+                {"action": "delete", "id": "latest", "expectedId": id_a},
+                storage=self.storage,
+            )
+        self.assertTrue(self.storage.latest_path.is_file())
+        self.assertEqual(self.storage.load_entry("latest")["id"], id_b)
+
+        # Match deletes latest.json
+        res = transcript.handle_request(
+            {"action": "delete", "id": "latest", "expectedId": id_b},
+            storage=self.storage,
+        )
+        self.assertEqual(res, {"ok": True, "latestRemoved": True})
+        self.assertFalse(self.storage.latest_path.exists())
+
+        # Corrupt latest.json with expectedId fails and does NOT delete the file
+        self.storage.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.storage.latest_path.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaises(transcript.BackendError):
+            transcript.handle_request(
+                {"action": "delete", "id": "latest", "expectedId": id_a},
+                storage=self.storage,
+            )
+        self.assertTrue(self.storage.latest_path.is_file())
+
+    def test_clear_cutoff_validation(self) -> None:
+        id_a = "1700000000001_dQw4w9WgXcQ_aaaaaa"
+        self.storage.save_result(self._record(id_a, "Video A"), limit=5)
+
+        for bad in (None, -1, True, False, 1.5, "1700000000001", [], {}):
+            with self.subTest(cutoff=bad):
+                with self.assertRaises(transcript.BackendError):
+                    transcript.handle_request({"action": "clear", "cutoff": bad}, storage=self.storage)
+
+        self.assertEqual([x["id"] for x in self.storage.list_history(5)], [id_a])
+        self.assertTrue(self.storage.latest_path.is_file())
+
+    def test_clear_cutoff_handles_older_equal_newer_and_unparseable_ids(self) -> None:
+        cutoff = 1700000000050
+        id_unparseable = "legacy_no_timestamp"
+        id_bad_prefix = "17000abc_dQw4w9WgXcQ_000000"
+        id_older = "1700000000049_dQw4w9WgXcQ_111111"
+        id_equal = "1700000000050_dQw4w9WgXcQ_222222"
+        id_newer = "1700000000051_dQw4w9WgXcQ_333333"
+
+        for eid, title in (
+            (id_unparseable, "Unparseable"),
+            (id_bad_prefix, "Bad Prefix"),
+            (id_older, "Older"),
+            (id_equal, "Equal"),
+            (id_newer, "Newer"),
+        ):
+            self.storage.save_result(self._record(eid, title), limit=10)
+
+        # latest.json currently holds id_newer (> cutoff) -> must survive.
+        res = transcript.handle_request({"action": "clear", "cutoff": cutoff}, storage=self.storage)
+        self.assertEqual(res, {"ok": True})
+
+        remaining_index_ids = [item["id"] for item in self.storage.list_history(10)]
+        remaining_disk_ids = {p.stem for p in self.storage.entries_dir.glob("*.json")}
+        self.assertEqual(remaining_index_ids, [id_newer])
+        self.assertEqual(remaining_disk_ids, {id_newer})
+        self.assertTrue(self.storage.latest_path.is_file())
+        self.assertEqual(self.storage.load_entry("latest")["id"], id_newer)
+
+        # When latest.json has timestamp == cutoff, < cutoff, or unparseable -> clear removes it.
+        for old_latest_id in (id_equal, id_older, id_unparseable):
+            with self.subTest(old_latest_id=old_latest_id):
+                self.storage.save_result(self._record(old_latest_id, "Old Latest"), limit=0)
+                self.assertTrue(self.storage.latest_path.is_file())
+                transcript.handle_request({"action": "clear", "cutoff": cutoff}, storage=self.storage)
+                self.assertFalse(self.storage.latest_path.exists())
+                # id_newer in history still untouched
+                self.assertEqual([item["id"] for item in self.storage.list_history(10)], [id_newer])
+                self.assertTrue(self.storage._entry_path(id_newer).is_file())
+
+        # Without cutoff -> unbounded clear removes everything including id_newer.
+        self.storage.save_result(self._record(id_newer, "Newer"), limit=0)
+        transcript.handle_request({"action": "clear"}, storage=self.storage)
+        self.assertEqual(self.storage.list_history(10), [])
+        self.assertEqual(list(self.storage.entries_dir.glob("*.json")), [])
+        self.assertFalse(self.storage.latest_path.exists())
+
+    def test_clear_cutoff_corrupt_and_oversized_index_preserves_newer_files(self) -> None:
+        cutoff = 1700000000050
+        id_old = "1700000000040_dQw4w9WgXcQ_111111"
+        id_eq = "1700000000050_dQw4w9WgXcQ_222222"
+        id_unparseable = "legacy_id"
+        id_new = "1700000000060_dQw4w9WgXcQ_333333"
+
+        # Case 1: corrupt index.json
+        for eid, title in (
+            (id_unparseable, "Legacy"),
+            (id_old, "Old"),
+            (id_eq, "Equal"),
+            (id_new, "New"),
+        ):
+            self.storage.save_result(self._record(eid, title), limit=10)
+
+        corrupt_bytes = b"{not-valid-json"
+        self.storage.index_path.write_bytes(corrupt_bytes)
+
+        transcript.handle_request({"action": "clear", "cutoff": cutoff}, storage=self.storage)
+
+        backups = list(self.storage.data_dir.glob("index.json.corrupt.*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), corrupt_bytes)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], [id_new])
+        self.assertEqual({p.stem for p in self.storage.entries_dir.glob("*.json")}, {id_new})
+        self.assertTrue(self.storage.latest_path.is_file())
+        self.assertEqual(self.storage.load_entry("latest")["id"], id_new)
+
+        # Case 2: oversized index.json
+        for eid, title in ((id_old, "Old"), (id_unparseable, "Legacy")):
+            self.storage.save_result(self._record(eid, title), limit=10)
+        self.storage.save_result(self._record(id_new, "New"), limit=10)
+        self.storage.index_path.write_bytes(b"[" + b" " * (transcript.MAX_STORED_INDEX_BYTES + 128) + b"]")
+
+        transcript.handle_request({"action": "clear", "cutoff": cutoff}, storage=self.storage)
+
+        oversized_backups = list(self.storage.data_dir.glob("index.json.oversized.*.bak"))
+        self.assertEqual(len(oversized_backups), 1)
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], [id_new])
+        self.assertEqual({p.stem for p in self.storage.entries_dir.glob("*.json")}, {id_new})
+        self.assertTrue(self.storage.latest_path.is_file())
+        self.assertEqual(self.storage.load_entry("latest")["id"], id_new)
+
+    def test_fetch_generates_record_id_at_save_time_after_download(self) -> None:
+        sub_url = "https://www.youtube.com/api/timedtext?lang=en"
+        info = sample_info(
+            title="Timed Save",
+            subtitles={"en": [{"ext": "json3", "url": sub_url, "name": "English"}]},
+        )
+        subs = {sub_url: (make_json3([(0, 1000, ["Hello timed."])]), "json3")}
+        captured_cutoff: dict[str, int] = {}
+
+        def on_download(_vid: str, _track: dict) -> None:
+            captured_cutoff["ms"] = transcript.time.time_ns() // 1_000_000
+            transcript.time.sleep(0.01)
+
+        client = FakeYtDlpClient(info, subs, on_download=on_download)
+        res = transcript.handle_request(
+            {"action": "fetch", "url": CANONICAL_URL, "limit": 0},
+            clipboard=FakeClipboard("clip"),
+            storage=self.storage,
+            client=client,
+        )
+        self.assertEqual(res["id"], "latest")
+        record_ts = transcript._parse_entry_id_timestamp_ms(res["recordId"])
+        assert record_ts is not None
+        self.assertGreater(record_ts, captured_cutoff["ms"])
 
 
 if __name__ == "__main__":

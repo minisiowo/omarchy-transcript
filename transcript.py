@@ -47,6 +47,7 @@ SUBTITLE_ALLOWED_HOSTS = {"youtube.com", "www.youtube.com"}
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LEGACY_ENTRY_ID_VIDEO_ID_RE = re.compile(r"^\d+_([A-Za-z0-9_-]{11})_[0-9a-f]{6}$")
 ENTRY_ID_RE = re.compile(r"^(?:latest|[A-Za-z0-9_-]{1,64})$")
+ENTRY_ID_TIMESTAMP_RE = re.compile(r"\A([0-9]+)(?:_|\Z)")
 TRACK_ID_RE = re.compile(r"^(manual|auto|translation):([A-Za-z0-9._-]{1,32})$")
 SUB_LANG_RAW_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
@@ -135,6 +136,15 @@ class ClipboardTooLargeError(BackendError):
 
 class StoredFileTooLargeError(BackendError):
     """Raised when a stored JSON file exceeds its read size bound."""
+
+
+LATEST_CHANGED_ERROR = (
+    "The latest transcript changed before this action ran. Retry on the current transcript."
+)
+
+
+class LatestChangedError(BackendError):
+    """Raised when latest.json no longer matches the caller's expected record id."""
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +277,37 @@ def validate_limit(raw: Any) -> int:
 
 
 def validate_entry_id(raw: Any) -> str:
-    if not isinstance(raw, str) or not ENTRY_ID_RE.match(raw):
+    if not isinstance(raw, str) or not ENTRY_ID_RE.fullmatch(raw):
         raise BackendError("Invalid entry id")
     return raw
+
+
+def validate_expected_id(raw: Any) -> str:
+    if not isinstance(raw, str) or raw == "latest" or not ENTRY_ID_RE.fullmatch(raw):
+        raise BackendError("Invalid expected id")
+    return raw
+
+
+def validate_cutoff_ms(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise BackendError("Invalid cutoff parameter")
+    return raw
+
+
+def _parse_entry_id_timestamp_ms(entry_id: Any) -> int | None:
+    if not isinstance(entry_id, str):
+        return None
+    match = ENTRY_ID_TIMESTAMP_RE.match(entry_id)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _is_entry_older_or_equal(entry_id: Any, cutoff_ms: int) -> bool:
+    ts = _parse_entry_id_timestamp_ms(entry_id)
+    if ts is None:
+        return True
+    return ts <= cutoff_ms
 
 
 def validate_track_id(raw: Any) -> str | None:
@@ -1434,9 +1472,11 @@ class Storage:
             out.append(entry)
         return out
 
-    def load_entry(self, entry_id: str) -> dict[str, Any]:
+    def load_entry(self, entry_id: str, expected_id: str | None = None) -> dict[str, Any]:
         with self._history_lock(shared=True):
             if entry_id != "latest":
+                if expected_id is not None and expected_id != entry_id:
+                    raise LatestChangedError(LATEST_CHANGED_ERROR)
                 self._validate_entries_dir(allow_missing=True)
             path = self._entry_path(entry_id)
             raw_bytes = _read_bounded_file_bytes(
@@ -1450,8 +1490,10 @@ class Storage:
                 data = json.loads(raw_bytes.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BackendError("Failed to read stored transcript") from exc
-        if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
-            raise BackendError("Stored transcript is corrupted")
+            if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
+                raise BackendError("Stored transcript is corrupted")
+            if expected_id is not None and data.get("id") != expected_id:
+                raise LatestChangedError(LATEST_CHANGED_ERROR)
         return data
 
     @staticmethod
@@ -1498,7 +1540,7 @@ class Storage:
             return False
         return isinstance(data, dict) and data.get("id") == entry_id
 
-    def delete_entry(self, entry_id: str) -> bool:
+    def delete_entry(self, entry_id: str, expected_id: str | None = None) -> bool:
         with self._history_lock():
             if entry_id == "latest":
                 try:
@@ -1509,8 +1551,27 @@ class Storage:
                     raise BackendError("Failed to access latest transcript") from exc
                 if not stat.S_ISREG(st.st_mode):
                     raise BackendError("Transcript entry not found")
+                if expected_id is not None:
+                    raw_bytes = _read_bounded_file_bytes(
+                        self.latest_path,
+                        MAX_STORED_ENTRY_BYTES,
+                        "Transcript entry",
+                        allow_missing=False,
+                    )
+                    assert raw_bytes is not None
+                    try:
+                        data = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise BackendError("Stored transcript is corrupted") from exc
+                    if not isinstance(data, dict):
+                        raise BackendError("Stored transcript is corrupted")
+                    if data.get("id") != expected_id:
+                        raise LatestChangedError(LATEST_CHANGED_ERROR)
                 self._unlink_file(self.latest_path, "latest transcript")
                 return True
+
+            if expected_id is not None and expected_id != entry_id:
+                raise LatestChangedError(LATEST_CHANGED_ERROR)
 
             self._validate_entries_dir(allow_missing=True)
             index, corrupt_raw = self._load_index_state()
@@ -1548,7 +1609,44 @@ class Storage:
                 latest_removed = True
             return latest_removed
 
-    def clear_history(self) -> None:
+    def _rebuild_index_from_files_unlocked(self, entry_files: list[Path]) -> list[dict[str, Any]]:
+        sorted_files = sorted(
+            entry_files,
+            key=lambda p: (_parse_entry_id_timestamp_ms(p.stem) or 0, p.stem),
+            reverse=True,
+        )
+        rebuilt: list[dict[str, Any]] = []
+        total_bytes = 2
+        for entry_file in sorted_files:
+            try:
+                raw_bytes = _read_bounded_file_bytes(
+                    entry_file,
+                    MAX_STORED_ENTRY_BYTES,
+                    "Transcript entry",
+                    allow_missing=True,
+                )
+            except BackendError:
+                continue
+            if raw_bytes is None:
+                continue
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
+                continue
+            summary = self._build_summary(data, entry_file.stem)
+            item_size = len(
+                json.dumps(summary, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+            added = item_size if not rebuilt else item_size + 1
+            if total_bytes + added > MAX_STORED_INDEX_BYTES:
+                break
+            total_bytes += added
+            rebuilt.append(summary)
+        return rebuilt
+
+    def clear_history(self, cutoff_ms: int | None = None) -> None:
         with self._history_lock():
             owned_children: list[Path] = []
             dir_st = self._validate_entries_dir(allow_missing=True)
@@ -1559,15 +1657,74 @@ class Storage:
                     raise BackendError("Failed to list history directory") from exc
                 owned_children = [child for child in children if self._is_owned_entry_file(child)]
 
-            # Clear index.json BEFORE unlinking entry files so a failed index
-            # write cannot leave index.json referencing deleted files.
-            if os.path.lexists(self.index_path):
+            if cutoff_ms is None:
+                # Clear index.json BEFORE unlinking entry files so a failed index
+                # write cannot leave index.json referencing deleted files.
+                if os.path.lexists(self.index_path):
+                    try:
+                        self._save_index([])
+                    except OSError as exc:
+                        raise BackendError("Failed to clear history index") from exc
+
+                for child in owned_children:
+                    self._unlink_file(child, "transcript entry")
+
                 try:
-                    self._save_index([])
+                    st = self.latest_path.lstat()
+                except FileNotFoundError:
+                    st = None
                 except OSError as exc:
+                    raise BackendError("Failed to access latest transcript") from exc
+                if st is not None and stat.S_ISREG(st.st_mode):
+                    self._unlink_file(self.latest_path, "latest transcript")
+                return
+
+            children_to_remove = [
+                child for child in owned_children if _is_entry_older_or_equal(child.stem, cutoff_ms)
+            ]
+            children_to_keep = [
+                child for child in owned_children if not _is_entry_older_or_equal(child.stem, cutoff_ms)
+            ]
+
+            index_exists = os.path.lexists(self.index_path)
+            corrupt_raw: bytes | None = None
+            oversized_index = False
+            kept_index: list[dict[str, Any]] = []
+            if index_exists:
+                try:
+                    existing_index, corrupt_raw = self._load_index_state()
+                except StoredFileTooLargeError:
+                    existing_index = []
+                    oversized_index = True
+
+                if corrupt_raw is not None or oversized_index:
+                    kept_index = self._rebuild_index_from_files_unlocked(children_to_keep)
+                else:
+                    kept_index = [
+                        item
+                        for item in existing_index
+                        if not _is_entry_older_or_equal(item.get("id"), cutoff_ms)
+                    ]
+
+                if corrupt_raw is not None:
+                    self._backup_corrupt_index(corrupt_raw)
+
+                oversized_backup_path: Path | None = None
+                oversized_backup_moved = False
+                if oversized_index:
+                    oversized_backup_path, oversized_backup_moved = self._backup_oversized_index()
+
+                # Update index.json BEFORE unlinking entry files so a failed index
+                # write cannot leave index.json referencing deleted files.
+                try:
+                    self._save_index(kept_index)
+                except (OSError, BackendError) as exc:
+                    self._rollback_oversized_backup(oversized_backup_path, oversized_backup_moved)
+                    if isinstance(exc, BackendError):
+                        raise
                     raise BackendError("Failed to clear history index") from exc
 
-            for child in owned_children:
+            for child in children_to_remove:
                 self._unlink_file(child, "transcript entry")
 
             try:
@@ -1577,7 +1734,21 @@ class Storage:
             except OSError as exc:
                 raise BackendError("Failed to access latest transcript") from exc
             if st is not None and stat.S_ISREG(st.st_mode):
-                self._unlink_file(self.latest_path, "latest transcript")
+                raw_latest = _read_bounded_file_bytes(
+                    self.latest_path,
+                    MAX_STORED_ENTRY_BYTES,
+                    "Latest transcript",
+                    allow_missing=True,
+                )
+                if raw_latest is not None:
+                    try:
+                        latest_data = json.loads(raw_latest.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        latest_id = None
+                    else:
+                        latest_id = latest_data.get("id") if isinstance(latest_data, dict) else None
+                    if _is_entry_older_or_equal(latest_id, cutoff_ms):
+                        self._unlink_file(self.latest_path, "latest transcript")
 
 
 # ---------------------------------------------------------------------------
@@ -2713,7 +2884,7 @@ def set_quick_copy_shortcut(raw_chord: Any, path: Path | None = None) -> dict[st
 
 
 def _generate_entry_id(video_id: str) -> str:
-    ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    ts = time.time_ns() // 1_000_000
     return f"{ts}_{video_id}_{secrets.token_hex(3)}"
 
 
@@ -2771,8 +2942,9 @@ def _perform_fetch_and_store(
         segments=segments,
     )
 
+    record_id = _generate_entry_id(video_id)
     record = {
-        "id": _generate_entry_id(video_id),
+        "id": record_id,
         "video_id": video_id,
         "url": source_url,
         "title": title,
@@ -2800,6 +2972,7 @@ def _perform_fetch_and_store(
         "ok": True,
         "copied": copied,
         "id": saved_id,
+        "recordId": record_id,
         "title": title,
         "channel": channel,
         "language": language,
@@ -2807,17 +2980,23 @@ def _perform_fetch_and_store(
     }
 
 
-def _read_latest_status(storage: Storage) -> tuple[bool, str]:
+def _read_latest_status(storage: Storage) -> tuple[bool, str, str]:
     try:
         raw = _read_bounded_file_bytes(
             storage.latest_path, MAX_STORED_ENTRY_BYTES, "latest transcript", allow_missing=True
         )
         data = json.loads(raw.decode("utf-8")) if raw is not None else None
     except (BackendError, UnicodeDecodeError, ValueError, RecursionError):
-        return False, ""
+        return False, "", ""
     if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
-        return False, ""
-    return True, sanitize_single_line(data.get("title"), "", max_length=MAX_TITLE_LENGTH)
+        return False, "", ""
+    raw_id = data.get("id")
+    latest_id = (
+        raw_id
+        if isinstance(raw_id, str) and raw_id != "latest" and ENTRY_ID_RE.fullmatch(raw_id)
+        else ""
+    )
+    return True, sanitize_single_line(data.get("title"), "", max_length=MAX_TITLE_LENGTH), latest_id
 
 
 def handle_request(
@@ -2847,34 +3026,55 @@ def handle_request(
         limit = validate_limit(request.get("limit"))
         with storage._history_lock(shared=True):
             items = storage.list_history(limit)
-            latest_available, latest_title = _read_latest_status(storage)
+            latest_available, latest_title, latest_id = _read_latest_status(storage)
         return {
             "ok": True,
             "items": items,
             "latestAvailable": latest_available,
             "latestTitle": latest_title,
+            "latestId": latest_id,
         }
 
     if action == "copy":
         entry_id = validate_entry_id(request.get("id"))
-        entry = storage.load_entry(entry_id)
+        expected_id = (
+            validate_expected_id(request["expectedId"])
+            if "expectedId" in request
+            else None
+        )
+        entry = storage.load_entry(entry_id, expected_id=expected_id)
         clipboard.write_text(entry["markdown"])
         return {"ok": True, "copied": True}
 
     if action == "delete":
         entry_id = validate_entry_id(request.get("id"))
-        latest_removed = storage.delete_entry(entry_id)
+        expected_id = (
+            validate_expected_id(request["expectedId"])
+            if "expectedId" in request
+            else None
+        )
+        latest_removed = storage.delete_entry(entry_id, expected_id=expected_id)
         return {"ok": True, "latestRemoved": latest_removed}
 
     if action == "clear":
-        storage.clear_history()
+        cutoff_ms = (
+            validate_cutoff_ms(request["cutoff"])
+            if "cutoff" in request
+            else None
+        )
+        storage.clear_history(cutoff_ms=cutoff_ms)
         return {"ok": True}
 
     if action == "export":
         entry_id = validate_entry_id(request.get("id"))
+        expected_id = (
+            validate_expected_id(request["expectedId"])
+            if "expectedId" in request
+            else None
+        )
         target_path = validate_export_path(request.get("path"))
         overwrite = validate_bool(request.get("overwrite"), "overwrite", default=False)
-        entry = storage.load_entry(entry_id)
+        entry = storage.load_entry(entry_id, expected_id=expected_id)
         _atomic_export_bytes(target_path, entry["markdown"].encode("utf-8"), overwrite=overwrite)
         return {"ok": True, "path": str(target_path)}
 
@@ -2970,6 +3170,8 @@ def main() -> int:
             raise BackendError("Invalid JSON request") from exc
 
         response = handle_request(request)
+    except LatestChangedError as exc:
+        response = {"ok": False, "error": str(exc), "code": "latest_changed"}
     except BackendError as exc:
         response = {"ok": False, "error": str(exc)}
     except Exception as exc:

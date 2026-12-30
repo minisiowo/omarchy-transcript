@@ -38,12 +38,14 @@ KeyboardPanel {
   property bool exportOpen: false
   property string exportTargetId: ""
   property string exportTargetTitle: ""
+  property string exportExpectedId: ""
   property string exportSubmittedPath: ""
   property int exportGeneration: -1
 
   // ConfirmDialog state ("overwrite" | "clear" | "")
   property string confirmMode: ""
   property string confirmItemId: ""
+  property string confirmExpectedId: ""
   property string confirmPath: ""
   property int confirmGeneration: -1
 
@@ -99,6 +101,7 @@ KeyboardPanel {
     root.exportOpen = false
     root.exportTargetId = ""
     root.exportTargetTitle = ""
+    root.exportExpectedId = ""
     root.exportSubmittedPath = ""
     root.exportGeneration = -1
   }
@@ -106,15 +109,22 @@ KeyboardPanel {
   function _resetConfirmState() {
     root.confirmMode = ""
     root.confirmItemId = ""
+    root.confirmExpectedId = ""
     root.confirmPath = ""
     root.confirmGeneration = -1
   }
 
   function _openExport(itemId, title) {
     if (!root.service || root.service.stateStale) return
+    var expectedId = ""
+    if (itemId === "latest") {
+      expectedId = Logic.safePlainText(root.service.latestId, 128)
+      if (expectedId === "" || expectedId === "latest") return
+    }
     root._resetConfirmState()
     root.exportTargetId = itemId
     root.exportTargetTitle = Logic.safePlainText(title, 140)
+    root.exportExpectedId = expectedId
     root.exportSubmittedPath = ""
     root.exportGeneration = root.service.resultGeneration
     var homeDir = Quickshell.env("HOME") || ""
@@ -147,7 +157,8 @@ KeyboardPanel {
       return
     }
     var targetPath = Logic.safePlainText(exportPathField.text, 1024)
-    if (root.service.exportEntry(root.exportTargetId, targetPath, false, root.exportGeneration)) {
+    var expectedId = root.exportTargetId === "latest" ? root.exportExpectedId : undefined
+    if (root.service.exportEntry(root.exportTargetId, targetPath, false, root.exportGeneration, expectedId)) {
       root.exportSubmittedPath = targetPath
     }
   }
@@ -194,17 +205,19 @@ KeyboardPanel {
         root.selectedTrackId = ""
       }
 
-      function onExportOverwriteNeeded(itemId, path, generation) {
+      function onExportOverwriteNeeded(itemId, path, generation, expectedId) {
         if (!root.open || !root.service || root.service.stateStale) return
         if (generation !== root.service.resultGeneration) return
         if (
           !root.exportOpen ||
           root.exportTargetId !== itemId ||
           root.exportGeneration !== generation ||
-          root.exportSubmittedPath !== path
+          root.exportSubmittedPath !== path ||
+          (itemId === "latest" && root.exportExpectedId !== expectedId)
         ) return
         root.confirmMode = "overwrite"
         root.confirmItemId = itemId
+        root.confirmExpectedId = expectedId
         root.confirmPath = path
         root.confirmGeneration = generation
         confirmDialog.selectedIndex = 0
@@ -543,12 +556,12 @@ KeyboardPanel {
                 iconText: "󰆏"
                 bordered: true
                 selected: root.service && root.service.statusKind === "manualCopy"
-                focusable: root.service !== null && !root.service.stateStale
-                enabled: root.service !== null && !root.service.stateStale
+                focusable: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
+                enabled: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
-                onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry("latest", root.service.resultGeneration)
+                onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry("latest", root.service.resultGeneration, root.service.latestId)
               }
 
               Button {
@@ -559,8 +572,8 @@ KeyboardPanel {
                 text: strings.t("banner.exportLatest")
                 iconText: "󰠘"
                 bordered: true
-                focusable: root.service !== null && !root.service.stateStale
-                enabled: root.service !== null && !root.service.stateStale
+                focusable: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
+                enabled: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
@@ -575,12 +588,12 @@ KeyboardPanel {
                 text: strings.t("banner.clearLatest")
                 iconText: "󰆴"
                 bordered: true
-                focusable: root.service !== null && !root.service.stateStale
-                enabled: root.service !== null && !root.service.stateStale
+                focusable: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
+                enabled: root.service !== null && !root.service.stateStale && root.service.latestId !== ""
                 foreground: root.panelUrgent
                 accent: root.panelUrgent
                 fontFamily: root.panelFont
-                onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry("latest", root.service.resultGeneration)
+                onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry("latest", root.service.resultGeneration, root.service.latestId)
               }
             }
           }
@@ -1346,12 +1359,13 @@ KeyboardPanel {
       onConfirmed: {
         var mode = root.confirmMode
         var itemId = root.confirmItemId
+        var expectedId = root.confirmExpectedId
         var path = root.confirmPath
         var gen = root.confirmGeneration
         root._resetConfirmState()
         if (!root.service || root.service.stateStale || gen !== root.service.resultGeneration) return
         if (mode === "overwrite") {
-          root.service.exportEntry(itemId, path, true, gen)
+          root.service.exportEntry(itemId, path, true, gen, itemId === "latest" ? expectedId : undefined)
         } else if (mode === "clear") {
           root.service.clearHistory(gen)
         }

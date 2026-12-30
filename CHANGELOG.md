@@ -17,6 +17,7 @@ Security fixes from the Omarchy Marketplace review.
 
 ### Fixed
 
+- Backend `copy`, `export`, and `delete` on `latest` now enforce an immutable `expectedId` under the history lock (failing without writing or deleting if `latest.json` changed), `clear` carries a confirmation `cutoff` timestamp so newer transcripts stay intact in index, entry files, and `latest.json`, and panel latest/manual-copy reconciliation tracks immutable record IDs instead of titles.
 - The panel hides stale latest-result actions, disables affected history-row actions while a post-job, delete, or clear refresh is pending, drops obsolete queued export/copy requests, and discards delayed responses or pending confirmations whose transcript context has changed.
 - Unrelated subtitle-track lookup failures before a post-job history refresh no longer suppress the deferred manual-copy notification.
 - The panel refreshes history and the latest result after a failed, timed-out or overlapping delete or clear.

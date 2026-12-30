@@ -65,14 +65,20 @@ class TestHistoryLatestMetadata(unittest.TestCase):
         res0 = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
         self.assertEqual(
             res0,
-            {"ok": True, "items": [], "latestAvailable": False, "latestTitle": ""},
+            {"ok": True, "items": [], "latestAvailable": False, "latestTitle": "", "latestId": ""},
         )
 
         self.storage.save_result(_make_record("1700000000001_dQw4w9WgXcQ_aaaaaa", "Only Latest"), limit=0)
         res1 = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
         self.assertEqual(
             res1,
-            {"ok": True, "items": [], "latestAvailable": True, "latestTitle": "Only Latest"},
+            {
+                "ok": True,
+                "items": [],
+                "latestAvailable": True,
+                "latestTitle": "Only Latest",
+                "latestId": "1700000000001_dQw4w9WgXcQ_aaaaaa",
+            },
         )
 
         # Deleting a non-latest entry preserves latest; deleting the latest entry clears latest.
@@ -82,12 +88,14 @@ class TestHistoryLatestMetadata(unittest.TestCase):
         res2 = transcript.handle_request({"action": "history", "limit": 5}, storage=self.storage)
         self.assertTrue(res2["latestAvailable"])
         self.assertEqual(res2["latestTitle"], "Entry B")
+        self.assertEqual(res2["latestId"], "1700000000003_dQw4w9WgXcQ_cccccc")
         self.assertEqual([x["title"] for x in res2["items"]], ["Entry B"])
 
         self.storage.delete_entry("1700000000003_dQw4w9WgXcQ_cccccc")
         res3 = transcript.handle_request({"action": "history", "limit": 5}, storage=self.storage)
         self.assertFalse(res3["latestAvailable"])
         self.assertEqual(res3["latestTitle"], "")
+        self.assertEqual(res3["latestId"], "")
         self.assertEqual(res3["items"], [])
 
     def test_history_fails_closed_for_symlink_and_corrupt_latest(self) -> None:
@@ -99,17 +107,26 @@ class TestHistoryLatestMetadata(unittest.TestCase):
         res_sym = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
         self.assertFalse(res_sym["latestAvailable"])
         self.assertEqual(res_sym["latestTitle"], "")
+        self.assertEqual(res_sym["latestId"], "")
 
         self.storage.latest_path.unlink()
         self.storage.latest_path.write_text("{not-json", encoding="utf-8")
         res_bad = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
         self.assertFalse(res_bad["latestAvailable"])
         self.assertEqual(res_bad["latestTitle"], "")
+        self.assertEqual(res_bad["latestId"], "")
 
         self.storage.latest_path.write_text(json.dumps({"title": "Missing Markdown"}), encoding="utf-8")
         res_missing_md = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
         self.assertFalse(res_missing_md["latestAvailable"])
         self.assertEqual(res_missing_md["latestTitle"], "")
+        self.assertEqual(res_missing_md["latestId"], "")
+
+        self.storage.latest_path.write_text(json.dumps({"title": "No ID", "markdown": "# No ID\n"}), encoding="utf-8")
+        res_no_id = transcript.handle_request({"action": "history", "limit": 0}, storage=self.storage)
+        self.assertTrue(res_no_id["latestAvailable"])
+        self.assertEqual(res_no_id["latestTitle"], "No ID")
+        self.assertEqual(res_no_id["latestId"], "")
 
 
 @unittest.skipUnless(shutil.which("quickshell"), "quickshell binary not installed")
@@ -876,7 +893,7 @@ ShellRoot {
         self.assertEqual(res_del["statusKind"], "idle")
         self.assertEqual(res_del["historyTitles"], ["Video A"])
 
-    def _install_python_shim(self, root: Path, delay_hook: str) -> None:
+    def _install_python_shim(self, root: Path, delay_hook: str = "", *, before_hook: str = "") -> None:
         real_python = sys.executable
         shim = (
             f"#!{real_python}\n"
@@ -891,6 +908,7 @@ ShellRoot {
             "except Exception:\n"
             "    req = {}\n"
             "root = Path(__file__).resolve().parent.parent\n"
+            f"{before_hook}\n"
             "proc = subprocess.run([REAL_PYTHON, *sys.argv[1:]], input=raw_in, capture_output=True)\n"
             f"{delay_hook}\n"
             "sys.stdout.buffer.write(proc.stdout)\n"
@@ -1092,6 +1110,8 @@ ShellRoot {
   P.Service {
     id: svc
     historyLimit: 0
+    latestAvailable: true
+    latestId: "1700000000001_AAAAAAAAAAA_aaaaaa"
   }
   property int phase: 0
 
@@ -3032,7 +3052,7 @@ ShellRoot {
     id: clearExternally
     command: [
       "python3", "-c",
-      "import json, pathlib; p = pathlib.Path('__ROOT__/runtime/omarchy-transcript/latest.json'); d = json.loads(p.read_text()); d['title'] = 'Video External'; p.write_text(json.dumps(d))"
+      "import json, pathlib; p = pathlib.Path('__ROOT__/runtime/omarchy-transcript/latest.json'); d = json.loads(p.read_text()); d['id'] = '1799999999999_EEEEEEEEEEE_eeeeee'; d['title'] = 'Video External'; p.write_text(json.dumps(d))"
     ]
     onExited: {
       svc.refreshHistory()
@@ -3629,6 +3649,747 @@ ShellRoot {
         self.assertEqual(res["statusAfterTracksOk"], "error")
         self.assertEqual(res["errorAfterTracksOk"], res["errorBeforeTracksOk"])
         self.assertNotEqual(res["errorAfterTracksOk"], "")
+
+    def test_repro1_dispatched_export_overwrite_delayed_before_load_cannot_write_video_b(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Delay the already-dispatched overwrite export BEFORE transcript.py loads latest.json.
+        before_hook = """
+if req.get("action") == "export" and req.get("overwrite") is True:
+    (root / "export_ow.dispatched").write_text("1")
+    deadline = time.monotonic() + 8
+    while not (root / "release_export_ow.gate").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+
+        def setup_env(root: Path) -> None:
+            self._install_panel_ui_stubs(root)
+            self._install_python_shim(root, before_hook=before_hook)
+            dl = root / "home" / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            (dl / "Video A.md").write_text("ORIGINAL A FILE\n", encoding="utf-8")
+
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+    onExportCompleted: completedSignals += 1
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property int completedSignals: 0
+  property string idA: ""
+
+  Process {
+    id: waitExportDispatched
+    command: ["test", "-f", "__ROOT__/export_ow.dispatched"]
+    onExited: function(code) {
+      if (code === 0 && phase === 3) {
+        phase = 4
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseExportOw; command: ["touch", "__ROOT__/release_export_ow.gate"] }
+
+  function findConfirmDialog(item) {
+    if (!item) return null
+    if (item.cancelText !== undefined && item.confirmText !== undefined && item.opened !== undefined) {
+      return item
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findConfirmDialog(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        idA = svc.latestId
+        panel._openExport("latest", svc.latestTitle)
+        panel._submitExport()
+        phase = 2
+      } else if (phase === 2 && panel.confirmMode === "overwrite") {
+        var dlg = findConfirmDialog(panel)
+        phase = 3
+        dlg.confirmed()
+      } else if (phase === 3 && !waitExportDispatched.running) {
+        waitExportDispatched.running = true
+      } else if (phase === 4 && !svc.busy) {
+        phase = 5
+        releaseExportOw.running = true
+      } else if (
+        phase === 5 &&
+        !releaseExportOw.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          idA: idA,
+          latestId: svc.latestId,
+          latestTitle: svc.latestTitle,
+          exportBusy: svc.exportBusy,
+          completedSignals: completedSignals,
+          statusNotice: svc.statusNotice,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=setup_env,
+        )
+        self.assertEqual(
+            (root / "home" / "Downloads" / "Video A.md").read_text(encoding="utf-8"),
+            "ORIGINAL A FILE\n",
+        )
+        self.assertTrue(res["idA"])
+        self.assertTrue(res["latestId"])
+        self.assertNotEqual(res["idA"], res["latestId"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertFalse(res["exportBusy"])
+        self.assertEqual(res["completedSignals"], 0)
+        self.assertEqual(res["statusNotice"], "")
+        flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+        self.assertNotIn("notify.exported.title", flat_notifs)
+
+    def test_delayed_copy_latest_before_load_cannot_copy_video_b(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Fetch A copies automatically (pastes 1 & 2 match); Fetch B has clipboard change (paste 4 differs)
+        # so B ends in manualCopy. Dispatched copy("latest") for A delayed before loading latest.json
+        # must NOT copy Video B to clipboard!
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-changed" if n == 4 else "clip-same")
+"""
+        fake_wl_copy = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+data = sys.stdin.read()
+with (root / "copied.log").open("a", encoding="utf-8") as fh:
+    fh.write(data.splitlines()[0] + "\\n")
+"""
+        before_hook = """
+if req.get("action") == "copy":
+    (root / "copy.dispatched").write_text("1")
+    deadline = time.monotonic() + 8
+    while not (root / "release_copy.gate").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+
+  Process {
+    id: waitCopyDispatched
+    command: ["test", "-f", "__ROOT__/copy.dispatched"]
+    onExited: function(code) {
+      if (code === 0 && phase === 2) {
+        phase = 3
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseCopy; command: ["touch", "__ROOT__/release_copy.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.copyEntry("latest", svc.resultGeneration, svc.latestId)
+      } else if (phase === 2 && !waitCopyDispatched.running) {
+        waitCopyDispatched.running = true
+      } else if (phase === 3 && !svc.busy) {
+        phase = 4
+        releaseCopy.running = true
+      } else if (
+        phase === 4 &&
+        !releaseCopy.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        console.log("TEST_RESULT=" + JSON.stringify({
+          statusKind: svc.statusKind,
+          latestTitle: svc.latestTitle,
+          latestId: svc.latestId
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            fake_wl_copy=fake_wl_copy,
+            before_run=lambda r: self._install_python_shim(r, before_hook=before_hook),
+        )
+        copied_headers = (root / "copied.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(copied_headers, ["# Video A"])
+        self.assertEqual(res["statusKind"], "manualCopy")
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertTrue(res["latestId"])
+
+    def test_repro2_delete_latest_behind_slow_tracks_cannot_delete_video_b(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+  property string idA: ""
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        idA = svc.latestId
+        phase = 2
+        // Aux queue blocked by slow tracks; click Delete Latest for A, then Fetch B.
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.deleteEntry("latest", svc.resultGeneration, svc.latestId)
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          idA: idA,
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          latestId: svc.latestId,
+          statusKind: svc.statusKind,
+          lastError: svc.lastError
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+        )
+        latest_path = root / "runtime" / "omarchy-transcript" / "latest.json"
+        self.assertTrue(latest_path.is_file(), "Video B latest.json must not be deleted by pending delete of A")
+        latest_data = json.loads(latest_path.read_text(encoding="utf-8"))
+        self.assertEqual(latest_data["title"], "Video B")
+        self.assertNotEqual(latest_data["id"], res["idA"])
+        self.assertTrue(res["latestAvailable"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["latestId"], latest_data["id"])
+        self.assertIn("changed", res["lastError"].lower())
+
+    def test_repro2_clear_history_behind_slow_tracks_keeps_video_b(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property string idA: ""
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  function findClearButton(item) {
+    if (!item) return null
+    if (item.tooltipText === "history.clear") return item
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findClearButton(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  function findConfirmDialog(item) {
+    if (!item) return null
+    if (item.cancelText !== undefined && item.confirmText !== undefined && item.opened !== undefined) {
+      return item
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findConfirmDialog(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 1 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        idA = svc.historyItems[0].id
+        // Block aux queue with slow tracks, open Clear History confirm and confirm it.
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        var clearBtn = findClearButton(panel)
+        clearBtn.clicked()
+        var dlg = findConfirmDialog(panel)
+        dlg.confirmed()
+        phase = 2
+        // Fetch B AFTER confirming clear, while clear is still queued behind slow tracks.
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          idA: idA,
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          historyIds: svc.historyItems.map(function(x) { return x.id }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          latestId: svc.latestId
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=self._install_panel_ui_stubs,
+        )
+        entries_dir = root / "data" / "omarchy-transcript" / "entries"
+        index_data = json.loads((root / "data" / "omarchy-transcript" / "index.json").read_text(encoding="utf-8"))
+        latest_data = json.loads((root / "runtime" / "omarchy-transcript" / "latest.json").read_text(encoding="utf-8"))
+
+        # Video A must be removed; Video B must survive in index.json, entries/, and latest.json.
+        self.assertEqual([x["title"] for x in index_data], ["Video B"])
+        id_b = index_data[0]["id"]
+        self.assertNotEqual(id_b, res["idA"])
+        self.assertFalse((entries_dir / f"{res['idA']}.json").exists())
+        self.assertTrue((entries_dir / f"{id_b}.json").is_file())
+        self.assertEqual(latest_data["id"], id_b)
+        self.assertEqual(res["historyTitles"], ["Video B"])
+        self.assertEqual(res["historyIds"], [id_b])
+        self.assertTrue(res["latestAvailable"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["latestId"], id_b)
+
+    def test_latest_refusal_without_id_external_replacement_recovery_and_same_title_manual_copy(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    print(json.dumps({
+        "id": vid, "title": "Shared Title", "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Fetch 1 (A): clipboard matches -> auto-copied.
+        # Fetch 2 (C): clipboard changes during fetch -> copied:false, but before post-job refresh
+        # an external replacement swaps latest.json to a DIFFERENT record with the SAME title!
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+if n == 4:
+    # Second clipboard check of Fetch C (after save_result): swap latest.json externally with same title.
+    latest_path = root / "runtime" / "omarchy-transcript" / "latest.json"
+    import json
+    d = json.loads(latest_path.read_text(encoding="utf-8"))
+    d["id"] = "1799999999999_DDDDDDDDDDD_dddddd"
+    d["markdown"] = "# Shared Title\\n\\n## Transcript\\n\\nExternal same title\\n"
+    latest_path.write_text(json.dumps(d), encoding="utf-8")
+    sys.stdout.write("clip-changed")
+    sys.exit(0)
+sys.stdout.write("clip-same")
+"""
+        fake_wl_copy = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+data = sys.stdin.read()
+with (root / "copied.log").open("a", encoding="utf-8") as fh:
+    fh.write(data.splitlines()[-1] + "\\n")
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+  property var refusedWithoutId: null
+  property string errorAfterExternalMismatch: ""
+  property string latestIdAfterExternalMismatch: ""
+
+  Process {
+    id: replaceLatestExternally
+    command: [
+      "python3", "-c",
+      "import json, pathlib; p = pathlib.Path('__ROOT__/runtime/omarchy-transcript/latest.json'); d = json.loads(p.read_text()); d['id'] = '1788888888888_BBBBBBBBBBB_bbbbbb'; d['markdown'] = chr(10).join(['# Shared Title', '', '## Transcript', '', 'External B', '']); p.write_text(json.dumps(d))"
+    ]
+    onExited: {
+      phase = 3
+      // Still holding A's latestId -> must fail with understandable mismatch error and refresh to B.
+      svc.copyEntry("latest")
+    }
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        // Without latestId, Service.qml must refuse all "latest" actions without enqueueing.
+        var c = svc.copyEntry("latest")
+        var e = svc.exportEntry("latest", "__ROOT__/out.md", false)
+        var d = svc.deleteEntry("latest")
+        refusedWithoutId = {
+          copy: c,
+          exp: e,
+          del: d,
+          queueLen: svc._auxQueue.length,
+          stateStale: svc.stateStale,
+          exportBusy: svc.exportBusy
+        }
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        replaceLatestExternally.running = true
+      } else if (
+        phase === 3 &&
+        !replaceLatestExternally.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        errorAfterExternalMismatch = svc.lastError
+        latestIdAfterExternalMismatch = svc.latestId
+        phase = 4
+        // Retrying copyEntry("latest") now uses refreshed B latestId and succeeds!
+        svc.copyEntry("latest")
+      } else if (
+        phase === 4 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        // Fetch C with copied:false, externally replaced with same title before refresh ->
+        // must NOT promote manualCopy banner or fire manualCopy notification!
+        svc.fetchUrl("https://www.youtube.com/watch?v=CCCCCCCCCCC", "")
+      } else if (
+        phase === 5 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          refusedWithoutId: refusedWithoutId,
+          errorAfterExternalMismatch: errorAfterExternalMismatch,
+          latestIdAfterExternalMismatch: latestIdAfterExternalMismatch,
+          finalStatusKind: svc.statusKind,
+          finalLatestId: svc.latestId,
+          finalLatestTitle: svc.latestTitle,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            fake_wl_copy=fake_wl_copy,
+        )
+        self.assertEqual(
+            res["refusedWithoutId"],
+            {
+                "copy": False,
+                "exp": False,
+                "del": False,
+                "queueLen": 0,
+                "stateStale": False,
+                "exportBusy": False,
+            },
+        )
+        self.assertIn("changed", res["errorAfterExternalMismatch"].lower())
+        self.assertEqual(res["latestIdAfterExternalMismatch"], "1788888888888_BBBBBBBBBBB_bbbbbb")
+        copied_lines = (root / "copied.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(copied_lines, ["Transcript AAAAAAAAAAA", "External B"])
+        self.assertEqual(res["finalStatusKind"], "idle")
+        self.assertEqual(res["finalLatestId"], "1799999999999_DDDDDDDDDDD_dddddd")
+        self.assertEqual(res["finalLatestTitle"], "Shared Title")
+        flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+        self.assertNotIn("notify.manualCopy.title", flat_notifs)
 
 
 if __name__ == "__main__":

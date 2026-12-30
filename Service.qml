@@ -40,6 +40,7 @@ Item {
   property string statusNotice: ""
   property bool latestAvailable: false
   property string latestTitle: ""
+  property string latestId: ""
   property bool stateStale: false
   property int resultGeneration: 0
 
@@ -64,7 +65,7 @@ Item {
   property bool _jobCanceled: false
   property bool _jobTimedOut: false
   property bool _pendingManualCopy: false
-  property string _pendingManualCopyTitle: ""
+  property string _pendingManualCopyId: ""
   property var _auxQueue: []
   property var _auxCurrent: null
   property bool _auxTimedOut: false
@@ -73,7 +74,7 @@ Item {
 
   signal panelRequested(string action)
   signal pasteReceived(string url)
-  signal exportOverwriteNeeded(string itemId, string path, int generation)
+  signal exportOverwriteNeeded(string itemId, string path, int generation, string expectedId)
   signal exportCompleted(string itemId, string path, int generation)
   signal settingsSaved()
   signal latestCleared()
@@ -204,7 +205,7 @@ Item {
     root._jobCanceled = false
     root._jobTimedOut = false
     root._pendingManualCopy = false
-    root._pendingManualCopyTitle = ""
+    root._pendingManualCopyId = ""
     root.activeAction = action
     root.activeUrl = url
     root.activeTrack = track
@@ -241,7 +242,7 @@ Item {
     if (root._jobCanceled) {
       root._jobCanceled = false
       root._pendingManualCopy = false
-      root._pendingManualCopyTitle = ""
+      root._pendingManualCopyId = ""
       root.statusKind = "canceled"
       root.lastError = ""
       root._notify(strings.t("notify.canceled.title"), strings.t("notify.canceled.body"), false)
@@ -249,7 +250,7 @@ Item {
     } else if (root._jobTimedOut) {
       root._jobTimedOut = false
       root._pendingManualCopy = false
-      root._pendingManualCopyTitle = ""
+      root._pendingManualCopyId = ""
       root.statusKind = "error"
       root.lastError = strings.t("error.timeout")
       root._notify(strings.t("notify.error.title"), root.lastError, true)
@@ -260,7 +261,7 @@ Item {
         root.statusKind = plan.statusKind
         root.lastError = ""
         root._pendingManualCopy = plan.pendingManualCopy
-        root._pendingManualCopyTitle = plan.pendingManualCopyTitle
+        root._pendingManualCopyId = plan.pendingManualCopyId
 
         if (plan.notifyKind === "copied") {
           root._notify(
@@ -279,7 +280,7 @@ Item {
           errMsg = stderrFallback !== "" ? stderrFallback : strings.t("error.backendMissing")
         }
         root._pendingManualCopy = false
-        root._pendingManualCopyTitle = ""
+        root._pendingManualCopyId = ""
         root.statusKind = "error"
         root.lastError = errMsg
         root._notify(strings.t("notify.error.title"), errMsg, true)
@@ -331,7 +332,16 @@ Item {
     root._enqueueAux(root._baseRequest("paste"), 5000)
   }
 
-  function copyEntry(itemId, expectedGeneration) {
+  function _resolveExpectedLatestId(expectedId) {
+    var candidate = Logic.safePlainText(
+      expectedId !== undefined && expectedId !== null ? expectedId : root.latestId,
+      128
+    )
+    if (candidate === "" || candidate === "latest") return ""
+    return candidate
+  }
+
+  function copyEntry(itemId, expectedGeneration, expectedId) {
     var id = Logic.safePlainText(itemId, 128)
     if (id === "" || root.stateStale) return false
     if (
@@ -343,11 +353,16 @@ Item {
     }
     var req = root._baseRequest("copy")
     req.id = id
+    if (id === "latest") {
+      var targetLatestId = root._resolveExpectedLatestId(expectedId)
+      if (targetLatestId === "") return false
+      req.expectedId = targetLatestId
+    }
     root._enqueueAux(req, 10000, { resultGeneration: root.resultGeneration })
     return true
   }
 
-  function deleteEntry(itemId, expectedGeneration) {
+  function deleteEntry(itemId, expectedGeneration, expectedId) {
     var id = Logic.safePlainText(itemId, 128)
     if (id === "") return false
     if (
@@ -357,16 +372,21 @@ Item {
     ) {
       return false
     }
+    var req = root._baseRequest("delete")
+    req.id = id
+    if (id === "latest") {
+      var targetLatestId = root._resolveExpectedLatestId(expectedId)
+      if (targetLatestId === "") return false
+      req.expectedId = targetLatestId
+    }
     root._historyRevision += 1
     root.stateStale = true
     root._bumpResultGeneration()
-    var req = root._baseRequest("delete")
-    req.id = id
     root._enqueueAux(req, 10000)
     return true
   }
 
-  function clearHistory(expectedGeneration) {
+  function clearHistory(expectedGeneration, cutoffMs) {
     if (
       expectedGeneration !== undefined &&
       expectedGeneration !== null &&
@@ -374,14 +394,20 @@ Item {
     ) {
       return false
     }
+    var cutoff = (cutoffMs !== undefined && cutoffMs !== null)
+      ? Math.floor(Number(cutoffMs))
+      : Date.now()
+    if (!isFinite(cutoff) || cutoff < 0) cutoff = Date.now()
     root._historyRevision += 1
     root.stateStale = true
     root._bumpResultGeneration()
-    root._enqueueAux(root._baseRequest("clear"), 10000)
+    var req = root._baseRequest("clear")
+    req.cutoff = cutoff
+    root._enqueueAux(req, 10000)
     return true
   }
 
-  function exportEntry(itemId, destinationPath, overwrite, expectedGeneration) {
+  function exportEntry(itemId, destinationPath, overwrite, expectedGeneration, expectedId) {
     var id = Logic.safePlainText(itemId, 128)
     var dest = Logic.safePlainText(destinationPath, 1024)
     if (id === "" || root.stateStale) return false
@@ -399,11 +425,16 @@ Item {
       }
       return false
     }
-    root.exportBusy = true
     var req = root._baseRequest("export")
     req.id = id
     req.path = dest
     req.overwrite = overwrite === true
+    if (id === "latest") {
+      var targetLatestId = root._resolveExpectedLatestId(expectedId)
+      if (targetLatestId === "") return false
+      req.expectedId = targetLatestId
+    }
+    root.exportBusy = true
     root._enqueueAux(req, 15000, { resultGeneration: root.resultGeneration })
     return true
   }
@@ -505,9 +536,10 @@ Item {
   }
 
   function _clearStaleAfterFailedRefresh() {
-    var hadLatest = root.latestAvailable || root.latestTitle !== "" || root.statusKind === "manualCopy"
+    var hadLatest = root.latestAvailable || root.latestTitle !== "" || root.latestId !== "" || root.statusKind === "manualCopy"
     root.latestAvailable = false
     root.latestTitle = ""
+    root.latestId = ""
     root.historyItems = []
     if (root.statusKind === "manualCopy") {
       root.statusKind = "idle"
@@ -631,7 +663,7 @@ Item {
       if (action === "history") {
         if (current && current.historyRevision === root._historyRevision) {
           root._pendingManualCopy = false
-          root._pendingManualCopyTitle = ""
+          root._pendingManualCopyId = ""
           if (
             root.stateStale &&
             !Logic.hasPendingStateSync(null, root._auxQueue, root._historyRevision)
@@ -679,33 +711,35 @@ Item {
           historyLimit: root.historyLimit,
           latestAvailable: root.latestAvailable,
           latestTitle: root.latestTitle,
+          latestId: root.latestId,
           statusKind: root.statusKind,
           pendingManualCopy: root._pendingManualCopy,
-          pendingManualCopyTitle: root._pendingManualCopyTitle
+          pendingManualCopyId: root._pendingManualCopyId
         },
         current,
         res
       )
       if (reconciled.clearPendingManualCopy) {
         root._pendingManualCopy = false
-        root._pendingManualCopyTitle = ""
+        root._pendingManualCopyId = ""
       }
       if (reconciled.apply) {
         var resultStateChanged = Logic.didResultStateChange(
           {
             latestAvailable: root.latestAvailable,
-            latestTitle: root.latestTitle,
+            latestId: root.latestId,
             historyItems: root.historyItems
           },
           {
             latestAvailable: reconciled.latestAvailable,
-            latestTitle: reconciled.latestTitle,
+            latestId: reconciled.latestId,
             historyItems: reconciled.items
           }
         )
         root.historyItems = reconciled.items
         root.latestAvailable = reconciled.latestAvailable
         root.latestTitle = reconciled.latestTitle
+        root.latestId = reconciled.latestId
         root.statusKind = reconciled.statusKind
         if (resultStateChanged) {
           root._bumpResultGeneration()
@@ -763,6 +797,9 @@ Item {
             root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
             root.statusKind = "error"
           }
+          if (res.code === "latest_changed") {
+            root.refreshHistory()
+          }
         }
       }
     } else if (Logic.isHistoryMutationAction(action)) {
@@ -782,12 +819,20 @@ Item {
           root.exportCompleted(String(req ? (req.id || "") : ""), savedPath, current.resultGeneration)
         } else if (res.error === "exists" && req) {
           if (!root.stateStale) {
-            root.exportOverwriteNeeded(String(req.id || ""), String(req.path || ""), current.resultGeneration)
+            root.exportOverwriteNeeded(
+              String(req.id || ""),
+              String(req.path || ""),
+              current.resultGeneration,
+              String(req.expectedId || "")
+            )
           }
         } else {
           if (!root.busy) {
             root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
             root.statusKind = "error"
+          }
+          if (res.code === "latest_changed") {
+            root.refreshHistory()
           }
         }
       }
@@ -1002,6 +1047,7 @@ Item {
         activeAction: root.activeAction,
         activeUrl: root.activeUrl,
         latestAvailable: root.stateStale ? false : root.latestAvailable,
+        latestId: root.stateStale ? "" : root.latestId,
         stateStale: root.stateStale,
         historyCount: root.historyItems.length,
         languages: root.languages,

@@ -221,7 +221,7 @@ function shouldSkipQueuedTracks(entry, currentTracksRevision) {
 function didResultStateChange(prevState, nextState) {
   if (!prevState || !nextState) return true
   if ((prevState.latestAvailable === true) !== (nextState.latestAvailable === true)) return true
-  if (String(prevState.latestTitle || "") !== String(nextState.latestTitle || "")) return true
+  if (String(prevState.latestId || "") !== String(nextState.latestId || "")) return true
   var prevItems = Array.isArray(prevState.historyItems) ? prevState.historyItems : []
   var nextItems = Array.isArray(nextState.historyItems) ? nextState.historyItems : []
   if (prevItems.length !== nextItems.length) return true
@@ -260,7 +260,18 @@ function planJobCompletion(res) {
       notifyTitle: safeTitle,
       startSuccessTimer: true,
       pendingManualCopy: false,
-      pendingManualCopyTitle: ""
+      pendingManualCopyId: ""
+    }
+  }
+
+  var recordId = ""
+  if (res) {
+    var candidate = safePlainText(res.recordId, 128)
+    if (candidate === "" || candidate === "latest") {
+      candidate = safePlainText(res.id, 128)
+    }
+    if (candidate !== "" && candidate !== "latest") {
+      recordId = candidate
     }
   }
 
@@ -270,7 +281,7 @@ function planJobCompletion(res) {
     notifyTitle: "",
     startSuccessTimer: false,
     pendingManualCopy: true,
-    pendingManualCopyTitle: safeTitle
+    pendingManualCopyId: recordId
   }
 }
 
@@ -287,8 +298,11 @@ function reconcileHistoryResponse(state, current, res) {
   var items = limit > 0 ? sanitizeHistoryItems(res.items).slice(0, limit) : []
   var hasLatestField = typeof res.latestAvailable === "boolean"
   var pendingManualCopy = state.pendingManualCopy === true
-  var pendingTitle = safePlainText(state.pendingManualCopyTitle, 180)
+  var pendingId = safePlainText(state.pendingManualCopyId, 128)
+  if (pendingId === "latest") pendingId = ""
   var currentStatus = String(state.statusKind || "idle")
+  var prevLatestId = safePlainText(state.latestId, 128)
+  if (prevLatestId === "latest") prevLatestId = ""
 
   if (!hasLatestField) {
     return {
@@ -296,6 +310,7 @@ function reconcileHistoryResponse(state, current, res) {
       items: items,
       latestAvailable: state.latestAvailable === true,
       latestTitle: String(state.latestTitle || ""),
+      latestId: prevLatestId,
       statusKind: currentStatus,
       latestCleared: false,
       notifyManualCopy: false,
@@ -306,12 +321,14 @@ function reconcileHistoryResponse(state, current, res) {
   if (res.latestAvailable === false) {
     var wasAvailableOrManual = state.latestAvailable === true
       || String(state.latestTitle || "") !== ""
+      || prevLatestId !== ""
       || currentStatus === "manualCopy"
     return {
       apply: true,
       items: items,
       latestAvailable: false,
       latestTitle: "",
+      latestId: "",
       statusKind: currentStatus === "manualCopy" ? "idle" : currentStatus,
       latestCleared: wasAvailableOrManual,
       notifyManualCopy: false,
@@ -320,15 +337,17 @@ function reconcileHistoryResponse(state, current, res) {
   }
 
   var nextTitle = safePlainText(res.latestTitle, 180)
-  var titleMatchesPending = pendingTitle === "" || nextTitle === pendingTitle
-  var promoteManualCopy = pendingManualCopy && (currentStatus === "idle" || currentStatus === "error") && titleMatchesPending
+  var nextId = safePlainText(res.latestId, 128)
+  if (nextId === "latest") nextId = ""
+  var idMatchesPending = pendingId !== "" && nextId !== "" && nextId === pendingId
+  var promoteManualCopy = pendingManualCopy && (currentStatus === "idle" || currentStatus === "error") && idMatchesPending
   var nextStatus = currentStatus
   if (promoteManualCopy) {
     nextStatus = "manualCopy"
   } else if (
     currentStatus === "manualCopy" &&
-    String(state.latestTitle || "") !== "" &&
-    nextTitle !== String(state.latestTitle || "")
+    prevLatestId !== "" &&
+    nextId !== prevLatestId
   ) {
     nextStatus = "idle"
   }
@@ -337,6 +356,7 @@ function reconcileHistoryResponse(state, current, res) {
     items: items,
     latestAvailable: true,
     latestTitle: nextTitle,
+    latestId: nextId,
     statusKind: nextStatus,
     latestCleared: false,
     notifyManualCopy: promoteManualCopy,
