@@ -8,10 +8,12 @@ Security fixes from the Omarchy Marketplace review.
 
 ### Security
 
-- Clipboard and `yt-dlp` output is limited while it is being read, and fallback subtitle downloads are limited on disk while they run. A process that exceeds a limit is killed together with its process group.
+- Clipboard (`wl-paste`), `yt-dlp`, and `hyprctl` output is size-bounded while being read, and stored history/entry JSON reads are size-bounded.
+- Intermediate HTTP redirect responses (`301`/`302`/`303`/`307`/`308`) during subtitle downloads are closed without draining their bodies so redirects cannot bypass the 10 MiB subtitle limit.
+- Fallback `yt-dlp` subtitle downloads enforce a hard per-file size limit (`RLIMIT_FSIZE`, 10 MiB + 1 byte), restrict `--sub-langs` to a single escaped language key (rejecting `all`), and apply a best-effort aggregate byte and file-count limit on the temporary workdir via incremental polling and a final check on exit (transient files deleted between polls cannot be prevented without OS-level quotas or cgroups).
 - Cookie files must be regular files (no symlinks) owned by you with no group or other access (`chmod 600`). `yt-dlp` receives a private temporary copy.
-- History updates from concurrent fetch, delete and clear operations are serialized with a file lock.
-- Cancelling or timing out a request now stops `yt-dlp` and removes temporary files.
+- History updates from concurrent fetch, delete and clear operations are serialized with a file lock. Index read errors fail safely without overwriting history, corrupt indexes are backed up before recovery, and delete/clear/eviction update `index.json` before removing entry files.
+- Bounded subprocesses run in their own process group with `SIGTERM`/`SIGHUP` deferred across process creation (without leaving signals blocked in the child). On timeout, limit violation, non-zero exit, or cancellation, the backend sends `SIGKILL` to the child's process group before reaping the leader (avoiding PID-reuse races) and removes temporary files; descendants that intentionally detach into a new process group or session cannot be reached by process-group signals.
 
 ### Changed
 

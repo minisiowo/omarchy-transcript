@@ -13,8 +13,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -361,6 +363,60 @@ class TestQuickCopyShortcut(unittest.TestCase):
         self.assertIn("changed externally", res["error"].lower())
         # Must NOT overwrite the external edit during rollback
         self.assertEqual(self.bindings_path.read_text(encoding="utf-8"), "-- external edit\n")
+
+    def test_hyprctl_output_overflow_aborts_mid_stream_and_kills_process_group(self) -> None:
+        for stream_name, limit_attr in (
+            ("stdout", "MAX_HYPRCTL_STDOUT_BYTES"),
+            ("stderr", "MAX_HYPRCTL_STDERR_BYTES"),
+        ):
+            with self.subTest(stream=stream_name):
+                child_pid_file = self.root / f"hyprctl_{stream_name}.pid"
+                grand_pid_file = self.root / f"hyprctl_{stream_name}_grand.pid"
+                fake_hyprctl = self.bin_dir / "hyprctl"
+                fake_hyprctl.write_text(
+                    f"""#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path({str(grand_pid_file)!r}).write_text(str(grand.pid), encoding="utf-8")
+target = sys.{stream_name}.buffer
+chunk = b"H" * 1024
+while True:
+    try:
+        target.write(chunk)
+        target.flush()
+    except BrokenPipeError:
+        time.sleep(30)
+""",
+                    encoding="utf-8",
+                )
+                fake_hyprctl.chmod(0o755)
+
+                env_path = f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+                with (
+                    mock.patch.dict(os.environ, {"PATH": env_path}),
+                    mock.patch.object(transcript, limit_attr, 4096),
+                ):
+                    started = time.monotonic()
+                    with self.assertRaises(transcript.BackendError) as ctx:
+                        transcript._run_hyprctl(["binds", "-j"])
+                    elapsed = time.monotonic() - started
+
+                self.assertIn("too large", str(ctx.exception).lower())
+                self.assertLess(elapsed, 2.5)
+                for pid_file in (child_pid_file, grand_pid_file):
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    deadline = time.monotonic() + 2.0
+                    alive = True
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            alive = False
+                            break
+                        time.sleep(0.02)
+                    self.assertFalse(alive, f"PID {pid} from {pid_file.name} should have been killed")
 
 
 if __name__ == "__main__":

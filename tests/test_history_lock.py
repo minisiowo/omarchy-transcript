@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -669,6 +670,132 @@ else:
         if self.storage.latest_path.exists():
             latest = self.storage.load_entry("latest")
             self.assertIsInstance(latest.get("markdown"), str)
+
+
+class TestStorageConsistencyAndRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.storage = transcript.Storage(
+            data_dir=self.root / "data",
+            runtime_dir=self.root / "runtime",
+            config_dir=self.root / "config",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_index_read_oserror_fails_safely_without_overwriting_history(self) -> None:
+        self.storage.save_result(_make_record("keep_1"), limit=10)
+        self.storage.save_result(_make_record("keep_2"), limit=10)
+        original_index = self.storage.index_path.read_bytes()
+
+        real_open = os.open
+
+        def failing_open(path, *args, **kwargs):
+            if os.fspath(path) == str(self.storage.index_path):
+                raise OSError(errno.EIO, "simulated index read error")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=failing_open):
+            with self.assertRaises(transcript.BackendError):
+                self.storage.list_history(10)
+            with self.assertRaises(transcript.BackendError):
+                self.storage.save_result(_make_record("new_3"), limit=10)
+            with self.assertRaises(transcript.BackendError):
+                self.storage.delete_entry("keep_1")
+
+        # Existing index and entries must remain completely intact
+        self.assertEqual(self.storage.index_path.read_bytes(), original_index)
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], ["keep_2", "keep_1"])
+        self.assertFalse(self.storage._entry_path("new_3").exists())
+
+    def test_index_write_failure_during_delete_leaves_no_dangling_reference(self) -> None:
+        self.storage.save_result(_make_record("del_1"), limit=10)
+        self.storage.save_result(_make_record("del_2"), limit=10)
+
+        with mock.patch.object(
+            self.storage, "_save_index", side_effect=OSError(errno.ENOSPC, "No space left")
+        ):
+            with self.assertRaises(transcript.BackendError):
+                self.storage.delete_entry("del_1")
+
+        # Index still references del_1 AND its entry file must still exist and load cleanly
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], ["del_2", "del_1"])
+        self.assertTrue(self.storage._entry_path("del_1").is_file())
+        self.assertEqual(self.storage.load_entry("del_1")["id"], "del_1")
+
+    def test_index_write_failure_during_clear_leaves_no_dangling_references(self) -> None:
+        self.storage.save_result(_make_record("clr_1"), limit=10)
+        self.storage.save_result(_make_record("clr_2"), limit=10)
+
+        with mock.patch.object(
+            self.storage, "_save_index", side_effect=OSError(errno.ENOSPC, "No space left")
+        ):
+            with self.assertRaises(transcript.BackendError):
+                self.storage.clear_history()
+
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], ["clr_2", "clr_1"])
+        self.assertTrue(self.storage._entry_path("clr_1").is_file())
+        self.assertTrue(self.storage._entry_path("clr_2").is_file())
+
+    def test_index_write_failure_during_eviction_leaves_no_dangling_references(self) -> None:
+        self.storage.save_result(_make_record("ev_1"), limit=2)
+        self.storage.save_result(_make_record("ev_2"), limit=2)
+
+        with mock.patch.object(
+            self.storage, "_save_index", side_effect=OSError(errno.ENOSPC, "No space left")
+        ):
+            with self.assertRaises(transcript.BackendError):
+                self.storage.save_result(_make_record("ev_3"), limit=2)
+
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], ["ev_2", "ev_1"])
+        self.assertTrue(self.storage._entry_path("ev_1").is_file())
+        self.assertTrue(self.storage._entry_path("ev_2").is_file())
+        self.assertFalse(self.storage._entry_path("ev_3").exists())
+
+    def test_corrupt_index_does_not_brick_and_preserves_backup_on_recovery(self) -> None:
+        self.storage.save_result(_make_record("orig_1"), limit=10)
+        corrupt_payload = b"{not valid json"
+        self.storage.index_path.write_bytes(corrupt_payload)
+
+        # Read path does not brick or modify disk
+        self.assertEqual(self.storage.list_history(10), [])
+        self.assertEqual(list(self.storage.data_dir.glob("index.json.corrupt.*.bak")), [])
+        self.assertEqual(self.storage.index_path.read_bytes(), corrupt_payload)
+
+        # If backup creation fails, index.json must NOT be overwritten
+        real_atomic_write = transcript._atomic_write_bytes
+
+        def fail_on_backup(path: Path, data: bytes, mode: int = 0o600) -> None:
+            if ".corrupt." in path.name:
+                raise OSError(errno.ENOSPC, "disk full")
+            real_atomic_write(path, data, mode=mode)
+
+        with mock.patch.object(transcript, "_atomic_write_bytes", side_effect=fail_on_backup):
+            with self.assertRaises(transcript.BackendError):
+                self.storage.save_result(_make_record("blocked_recover"), limit=10)
+        self.assertEqual(self.storage.index_path.read_bytes(), corrupt_payload)
+
+        # Normal save backs up the corrupt index (0600), preserves existing entry files, and recovers
+        self.storage.save_result(_make_record("recovered_2"), limit=10)
+        backups = list(self.storage.data_dir.glob("index.json.corrupt.*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), corrupt_payload)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertTrue(self.storage._entry_path("orig_1").is_file())
+        self.assertEqual([item["id"] for item in self.storage.list_history(10)], ["recovered_2"])
+
+        # Non-list JSON and invalid UTF-8 are also treated as corrupt and backed up on recovery
+        for bad_bytes in (b'{"not": "a list"}', b"\xff\xfe\x00"):
+            self.storage.index_path.write_bytes(bad_bytes)
+            self.assertEqual(self.storage.list_history(10), [])
+            before = set(self.storage.data_dir.glob("index.json.corrupt.*.bak"))
+            self.storage.save_result(_make_record("recovered_next"), limit=10)
+            after = set(self.storage.data_dir.glob("index.json.corrupt.*.bak"))
+            created = list(after - before)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].read_bytes(), bad_bytes)
 
 
 if __name__ == "__main__":

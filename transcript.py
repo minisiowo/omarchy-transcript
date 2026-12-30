@@ -48,6 +48,7 @@ VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LEGACY_ENTRY_ID_VIDEO_ID_RE = re.compile(r"^\d+_([A-Za-z0-9_-]{11})_[0-9a-f]{6}$")
 ENTRY_ID_RE = re.compile(r"^(?:latest|[A-Za-z0-9_-]{1,64})$")
 TRACK_ID_RE = re.compile(r"^(manual|auto|translation):([A-Za-z0-9._-]{1,32})$")
+SUB_LANG_RAW_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 VTT_TIMING_RE = re.compile(
     r"^(?:(?P<sh>\d{1,2}):)?(?P<sm>\d{2}):(?P<ss>\d{2})\.(?P<sms>\d{3})\s*-->\s*"
@@ -66,12 +67,21 @@ MAX_CLIPBOARD_STDERR_BYTES = 64 * 1024
 MAX_YTDLP_JSON_BYTES = 20 * 1024 * 1024
 MAX_YTDLP_STDERR_BYTES = 256 * 1024
 MAX_YTDLP_CLI_STDOUT_BYTES = 256 * 1024
+MAX_HYPRCTL_STDOUT_BYTES = 2 * 1024 * 1024
+MAX_HYPRCTL_STDERR_BYTES = 64 * 1024
 MAX_SUBTITLE_BYTES = 10 * 1024 * 1024
 MAX_COOKIES_BYTES = 1 * 1024 * 1024
-MAX_SUBTITLE_WORKDIR_FILES = 64
+MAX_STORED_INDEX_BYTES = 2 * 1024 * 1024
+MAX_STORED_ENTRY_BYTES = 32 * 1024 * 1024
+MAX_SUBTITLE_WORKDIR_FILES = 16
 YTDLP_TIMEOUT_SECONDS = 30
 SUBTITLE_HTTP_TIMEOUT_SECONDS = 15
 CLIPBOARD_TIMEOUT_SECONDS = 5
+_DEFERRED_SIGNALS = frozenset(
+    sig
+    for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None))
+    if sig is not None
+)
 
 VALID_ACTIONS = {
     "quick",
@@ -343,6 +353,14 @@ def _is_fsize_error(returncode: int, stderr: str) -> bool:
 
 
 def _check_dir_limits(root: Path, max_bytes: int, max_files: int | None = None) -> None:
+    """Best-effort incremental check of workdir entry count and regular-file size.
+
+    Iterates os.scandir() lazily so an entry-count burst aborts without
+    materializing the whole directory. Note that periodic polling provides a
+    best-effort aggregate cap (transient files created and unlinked between
+    polls cannot be prevented without OS-level quotas or cgroups), while
+    RLIMIT_FSIZE enforces the hard per-file size limit.
+    """
     total_bytes = 0
     total_entries = 0
     seen_inodes: set[tuple[int, int]] = set()
@@ -352,63 +370,82 @@ def _check_dir_limits(root: Path, max_bytes: int, max_files: int | None = None) 
         current = stack.pop()
         try:
             with os.scandir(current) as it:
-                entries = list(it)
+                for entry in it:
+                    total_entries += 1
+                    if max_files is not None and total_entries > max_files:
+                        raise _ProcessDiskLimitError()
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(st.st_mode):
+                        inode_key = (st.st_dev, st.st_ino)
+                        if inode_key in seen_inodes:
+                            continue
+                        seen_inodes.add(inode_key)
+                        total_bytes += st.st_size
+                        if total_bytes > max_bytes:
+                            raise _ProcessDiskLimitError()
         except OSError:
             continue
 
-        for entry in entries:
-            total_entries += 1
-            if max_files is not None and total_entries > max_files:
-                raise _ProcessDiskLimitError()
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                stack.append(Path(entry.path))
-            elif stat.S_ISREG(st.st_mode):
-                inode_key = (st.st_dev, st.st_ino)
-                if inode_key in seen_inodes:
-                    continue
-                seen_inodes.add(inode_key)
-                total_bytes += st.st_size
-                if total_bytes > max_bytes:
-                    raise _ProcessDiskLimitError()
-
 
 def _kill_and_reap_process_group(proc: subprocess.Popen[bytes]) -> None:
-    """Kill the child's entire process group and reap the child process."""
-    if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except OSError:
-                pass
+    """Kill the child's process group and reap the child process.
 
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
+    Safety invariant: callers keep ``proc`` unreaped (``proc.returncode is None``)
+    until failure checks (such as the final workdir scan) have completed. While
+    ``proc`` is unreaped, the kernel cannot reuse ``proc.pid`` for an unrelated
+    process, so ``os.killpg(proc.pid, SIGKILL)`` safely targets only our child's
+    process group even after the leader has exited into a zombie state.
+    Descendants that intentionally detach into a new process group or session
+    cannot be reached via process-group signals.
+    """
+    saved_sigmask: set[int] | None = None
+    if hasattr(signal, "pthread_sigmask") and _DEFERRED_SIGNALS:
+        saved_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, _DEFERRED_SIGNALS)
+    try:
+        if proc.returncode is None:
             try:
-                pipe.close()
-            except OSError:
-                pass
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except OSError:
+                    pass
 
-    if proc.returncode is None:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        if proc.returncode is None:
             try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=1)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            except OSError:
                 pass
-        except OSError:
-            pass
+    finally:
+        if saved_sigmask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, saved_sigmask)
+
+
+def _child_has_exited_unreaped(pid: int) -> Any:
+    """Return waitid result if ``pid`` has exited (leaving it unreaped), else None."""
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
 
 
 def _run_bounded_process(
@@ -423,20 +460,33 @@ def _run_bounded_process(
     max_dir_files: int | None = None,
     poll_interval: float = 0.05,
 ) -> _ProcessResult:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        preexec_fn=preexec_fn,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     deadline = time.monotonic() + timeout
     selector = selectors.DefaultSelector()
+    wait_selector: selectors.BaseSelector | None = None
+    pidfd: int | None = None
+    proc: subprocess.Popen[bytes] | None = None
+
+    has_sigmask = hasattr(signal, "pthread_sigmask") and bool(_DEFERRED_SIGNALS)
+    saved_sigmask: set[int] | None = (
+        signal.pthread_sigmask(signal.SIG_BLOCK, _DEFERRED_SIGNALS)
+        if has_sigmask
+        else None
+    )
+    mask_restored = saved_sigmask is None
+
+    def _restore_sigmask() -> None:
+        nonlocal mask_restored
+        if not mask_restored and saved_sigmask is not None:
+            mask_restored = True
+            signal.pthread_sigmask(signal.SIG_SETMASK, saved_sigmask)
+
+    def _child_preexec() -> None:
+        if saved_sigmask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, saved_sigmask)
+        if preexec_fn is not None:
+            preexec_fn()
 
     def _check_watch_dir() -> None:
         if watch_dir is not None and max_dir_bytes is not None:
@@ -447,6 +497,24 @@ def _run_bounded_process(
             )
 
     try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=_child_preexec,
+        )
+        if hasattr(os, "pidfd_open"):
+            try:
+                pidfd = os.pidfd_open(proc.pid)
+            except OSError:
+                pidfd = None
+        # proc is now owned by this try block. Restoring the signal mask delivers
+        # any SIGTERM/SIGHUP that arrived during Popen so except kills the group.
+        _restore_sigmask()
+
+        assert proc.stdout is not None and proc.stderr is not None
         os.set_blocking(proc.stdout.fileno(), False)
         os.set_blocking(proc.stderr.fileno(), False)
         selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
@@ -491,30 +559,61 @@ def _run_bounded_process(
 
             _check_watch_dir()
 
+        # Wait for the leader to exit WITHOUT reaping it (WNOWAIT), pinning its
+        # PID/PGID against PID reuse while we run the final watch_dir check and
+        # kill any surviving process-group members on failure.
+        if pidfd is not None:
+            wait_selector = selectors.DefaultSelector()
+            wait_selector.register(pidfd, selectors.EVENT_READ)
+
+        wait_info = None
         while True:
             _check_watch_dir()
+            wait_info = _child_has_exited_unreaped(proc.pid)
+            if wait_info is not None:
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _ProcessTimeoutError()
             wait_step = min(remaining, poll_interval) if watch_dir is not None else remaining
-            try:
-                returncode = proc.wait(timeout=wait_step)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+            if wait_selector is not None:
+                wait_selector.select(timeout=wait_step)
+            else:
+                time.sleep(min(wait_step, poll_interval))
 
         _check_watch_dir()
+
+        # If the leader exited non-zero or was killed by a signal, kill any
+        # remaining members of its process group before reaping the leader.
+        if wait_info.si_code != os.CLD_EXITED or wait_info.si_status != 0:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        returncode = proc.wait()
         return _ProcessResult(returncode, bytes(stdout_buf), bytes(stderr_buf))
     except BaseException:
-        _kill_and_reap_process_group(proc)
+        if proc is not None:
+            _kill_and_reap_process_group(proc)
         raise
     finally:
+        _restore_sigmask()
         selector.close()
-        for pipe in (proc.stdout, proc.stderr):
+        if wait_selector is not None:
+            wait_selector.close()
+        if pidfd is not None:
             try:
-                pipe.close()
+                os.close(pidfd)
             except OSError:
                 pass
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +765,61 @@ def _atomic_export_bytes(path: Path, data: bytes, overwrite: bool) -> None:
         except OSError:
             pass
         raise
+
+
+def _read_bounded_file_bytes(
+    path: Path,
+    max_bytes: int,
+    label: str,
+    *,
+    allow_missing: bool = False,
+) -> bytes | None:
+    """Read a regular, non-symlink file up to ``max_bytes`` without blocking."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise BackendError(f"{label} not found") from exc
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and allow_missing:
+            return None
+        if exc.errno == errno.ELOOP:
+            raise BackendError(f"{label} must not be a symbolic link") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise BackendError(f"{label} is not a regular file") from exc
+        raise BackendError(f"Failed to read {label.lower()}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BackendError(f"{label} is not a regular file")
+        if st.st_size > max_bytes:
+            raise BackendError(f"{label} is too large")
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise BackendError(f"{label} is too large")
+        return b"".join(chunks)
+    except BackendError:
+        raise
+    except OSError as exc:
+        raise BackendError(f"Failed to read {label.lower()}") from exc
+    finally:
+        os.close(fd)
 
 
 STORAGE_LOCK_FILENAME = ".history.lock"
@@ -868,20 +1022,49 @@ class Storage:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _load_index(self) -> list[dict[str, Any]]:
-        if not self.index_path.is_file():
-            return []
+    def _load_index_state(self) -> tuple[list[dict[str, Any]], bytes | None]:
+        """Load index entries, distinguishing missing, unreadable, and corrupt files.
+
+        - Missing file -> returns ([], None).
+        - Unreadable / oversized / non-regular file -> raises BackendError so
+          callers never silently replace existing history.
+        - Unparseable UTF-8 / JSON or non-list JSON -> returns ([], raw_bytes)
+          so read paths stay non-destructive while write paths can preserve a
+          backup before recovering.
+        """
+        raw_bytes = _read_bounded_file_bytes(
+            self.index_path,
+            MAX_STORED_INDEX_BYTES,
+            "History index",
+            allow_missing=True,
+        )
+        if raw_bytes is None:
+            return [], None
         try:
-            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return [], raw_bytes
         if not isinstance(raw, list):
-            return []
+            return [], raw_bytes
         items: list[dict[str, Any]] = []
         for item in raw:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and ENTRY_ID_RE.match(item["id"]):
                 if item["id"] != "latest":
                     items.append(item)
+        return items, None
+
+    def _backup_corrupt_index(self, raw_bytes: bytes) -> Path:
+        try:
+            _ensure_private_dir(self.data_dir)
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = self.data_dir / f"index.json.corrupt.{ts}_{secrets.token_hex(3)}.bak"
+            _atomic_write_bytes(backup_path, raw_bytes, mode=0o600)
+            return backup_path
+        except OSError as exc:
+            raise BackendError("Failed to back up corrupted history index") from exc
+
+    def _load_index(self) -> list[dict[str, Any]]:
+        items, _ = self._load_index_state()
         return items
 
     def _save_index(self, items: list[dict[str, Any]]) -> None:
@@ -987,11 +1170,18 @@ class Storage:
             _ensure_private_dir(self.data_dir)
             _ensure_private_dir(self.entries_dir)
 
-            entry_id = record["id"]
-            entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            _atomic_write_bytes(self._entry_path(entry_id), entry_payload, mode=0o600)
+            # Read existing index first so an unreadable/oversized index fails
+            # before mutating history files or overwriting index.json.
+            existing_index, corrupt_raw = self._load_index_state()
+            if corrupt_raw is not None:
+                self._backup_corrupt_index(corrupt_raw)
 
-            index = self._load_index()
+            entry_id = record["id"]
+            entry_path = self._entry_path(entry_id)
+            existed_on_disk = os.path.lexists(entry_path)
+            entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            _atomic_write_bytes(entry_path, entry_payload, mode=0o600)
+
             summary = {
                 "id": entry_id,
                 "title": record["title"],
@@ -1002,12 +1192,20 @@ class Storage:
             video_id = record.get("video_id")
             if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
                 summary["video_id"] = video_id
-            index = [item for item in index if item.get("id") != entry_id]
+            index = [item for item in existing_index if item.get("id") != entry_id]
             index.insert(0, summary)
 
             evicted = index[limit:]
             index = index[:limit]
-            self._save_index(index)
+            try:
+                self._save_index(index)
+            except OSError as exc:
+                if not existed_on_disk:
+                    try:
+                        entry_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise BackendError("Failed to update history index") from exc
 
             for old in evicted:
                 old_id = old.get("id")
@@ -1042,11 +1240,16 @@ class Storage:
     def load_entry(self, entry_id: str) -> dict[str, Any]:
         with self._history_lock(shared=True):
             path = self._entry_path(entry_id)
-            if not path.is_file():
-                raise BackendError("Transcript entry not found")
+            raw_bytes = _read_bounded_file_bytes(
+                path,
+                MAX_STORED_ENTRY_BYTES,
+                "Transcript entry",
+                allow_missing=False,
+            )
+            assert raw_bytes is not None
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BackendError("Failed to read stored transcript") from exc
         if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
             raise BackendError("Stored transcript is corrupted")
@@ -1078,14 +1281,19 @@ class Storage:
 
     def _latest_matches_id(self, entry_id: str) -> bool:
         try:
-            st = self.latest_path.lstat()
-        except OSError:
+            raw_bytes = _read_bounded_file_bytes(
+                self.latest_path,
+                MAX_STORED_ENTRY_BYTES,
+                "Latest transcript",
+                allow_missing=True,
+            )
+        except BackendError:
             return False
-        if not stat.S_ISREG(st.st_mode):
+        if raw_bytes is None:
             return False
         try:
-            data = json.loads(self.latest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
             return False
         return isinstance(data, dict) and data.get("id") == entry_id
 
@@ -1103,20 +1311,26 @@ class Storage:
                 self._unlink_file(self.latest_path, "latest transcript")
                 return True
 
-            index = self._load_index()
+            index, corrupt_raw = self._load_index_state()
             new_index = [item for item in index if item.get("id") != entry_id]
             entry_path = self._entry_path(entry_id)
             existed = len(new_index) != len(index) or os.path.lexists(entry_path)
             if not existed:
                 raise BackendError("Transcript entry not found")
 
-            if os.path.lexists(entry_path):
-                self._unlink_file(entry_path, "transcript entry")
-            if self.index_path.exists() or new_index:
+            if corrupt_raw is not None:
+                self._backup_corrupt_index(corrupt_raw)
+
+            # Update index.json BEFORE unlinking entry_path so a failed index
+            # write never leaves index.json pointing at a deleted entry file.
+            if os.path.lexists(self.index_path) or new_index:
                 try:
                     self._save_index(new_index)
                 except OSError as exc:
                     raise BackendError("Failed to update history index") from exc
+
+            if os.path.lexists(entry_path):
+                self._unlink_file(entry_path, "transcript entry")
 
             latest_removed = False
             if self._latest_matches_id(entry_id):
@@ -1126,20 +1340,24 @@ class Storage:
 
     def clear_history(self) -> None:
         with self._history_lock():
+            owned_children: list[Path] = []
             if self.entries_dir.is_dir():
                 try:
                     children = list(self.entries_dir.iterdir())
                 except OSError as exc:
                     raise BackendError("Failed to list history directory") from exc
-                for child in children:
-                    if self._is_owned_entry_file(child):
-                        self._unlink_file(child, "transcript entry")
+                owned_children = [child for child in children if self._is_owned_entry_file(child)]
 
-            if self.index_path.exists():
+            # Clear index.json BEFORE unlinking entry files so a failed index
+            # write cannot leave index.json referencing deleted files.
+            if os.path.lexists(self.index_path):
                 try:
                     self._save_index([])
                 except OSError as exc:
                     raise BackendError("Failed to clear history index") from exc
+
+            for child in owned_children:
+                self._unlink_file(child, "transcript entry")
 
             try:
                 st = self.latest_path.lstat()
@@ -1604,11 +1822,53 @@ def _is_allowed_subtitle_url(url: str) -> bool:
     return any(host.endswith(suffix) for suffix in SUBTITLE_ALLOWED_HOST_SUFFIXES)
 
 
+class _NoDrainRedirectFP:
+    """Wrapper preventing HTTPRedirectHandler from draining unbounded redirect bodies."""
+
+    def __init__(self, fp: Any) -> None:
+        self._fp = fp
+
+    def read(self, *args: Any, **kwargs: Any) -> bytes:
+        return b""
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fp, name)
+
+
 class _SubtitleRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _is_allowed_subtitle_url(newurl):
             raise BackendError("Unexpected subtitle redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Inherited HTTPRedirectHandler calls fp.read() with no size limit before
+        # following a redirect. Close intermediate responses without draining.
+        wrapped = _NoDrainRedirectFP(fp) if fp is not None else None
+        try:
+            return super().http_error_302(req, wrapped, code, msg, headers)
+        except BackendError:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _encode_ytdlp_sub_lang(raw_key: Any) -> str:
+    """Validate and regex-escape a subtitle key so yt-dlp fetches only one language."""
+    if not isinstance(raw_key, str) or not SUB_LANG_RAW_KEY_RE.fullmatch(raw_key):
+        raise BackendError("Invalid subtitle language key")
+    if raw_key.lower() == "all":
+        raise BackendError("Invalid subtitle language key")
+    return re.escape(raw_key)
 
 
 class YtDlpClient:
@@ -1626,6 +1886,7 @@ class YtDlpClient:
         cmd = [
             "yt-dlp",
             "--ignore-config",
+            "--no-cache-dir",
             "--skip-download",
             "--no-playlist",
             "--no-warnings",
@@ -1694,6 +1955,11 @@ class YtDlpClient:
                     return data, ext
             except BackendError:
                 raise
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.close()
+                except OSError:
+                    pass
             except (urllib.error.URLError, TimeoutError, OSError):
                 # Fall back to yt-dlp CLI download below
                 pass
@@ -1702,7 +1968,7 @@ class YtDlpClient:
 
     def _download_subtitle_via_cli(self, video_id: str, track: dict[str, Any]) -> tuple[bytes, str]:
         url = canonical_youtube_url(video_id)
-        raw_key = track["raw_key"]
+        sub_lang_pattern = _encode_ytdlp_sub_lang(track.get("raw_key"))
         kind = track["kind"]
         max_sub_bytes = MAX_SUBTITLE_BYTES
         with (
@@ -1720,7 +1986,7 @@ class YtDlpClient:
             cmd.extend(
                 [
                     "--sub-langs",
-                    raw_key,
+                    sub_lang_pattern,
                     "--sub-format",
                     "json3/vtt",
                     "-o",
@@ -1729,6 +1995,17 @@ class YtDlpClient:
                     url,
                 ]
             )
+            # Disk enforcement:
+            # - Hard per-file cap: RLIMIT_FSIZE at max_sub_bytes + 1 (lets exact
+            #   max_sub_bytes files succeed while stopping oversized writes via
+            #   EFBIG/SIGXFSZ and letting the > max_sub_bytes check catch an
+            #   ignored EFBIG).
+            # - Single-language cap: --sub-langs is validated, rejects "all",
+            #   and regex-escapes raw_key so yt-dlp downloads at most one track.
+            # - Best-effort aggregate cap: periodic incremental scandir polling
+            #   and a final check cap temp workdir bytes and entry count, but
+            #   cannot prevent transient files deleted between polls from
+            #   briefly exceeding the aggregate cap without OS quotas/cgroups.
             fsize_limit = max_sub_bytes + 1
             try:
                 proc = _run_bounded_process(
@@ -1847,16 +2124,20 @@ def _modmask_to_chord(modmask: int, key: str) -> str:
 
 def _run_hyprctl(args: list[str]) -> str:
     try:
-        proc = subprocess.run(
+        proc = _run_bounded_process(
             ["hyprctl", *args],
-            capture_output=True,
             timeout=HYPRCTL_TIMEOUT_SECONDS,
-            check=False,
+            max_stdout_bytes=MAX_HYPRCTL_STDOUT_BYTES,
+            max_stderr_bytes=MAX_HYPRCTL_STDERR_BYTES,
         )
     except FileNotFoundError as exc:
         raise BackendError("hyprctl is not available") from exc
-    except subprocess.TimeoutExpired as exc:
+    except _ProcessTimeoutError as exc:
         raise BackendError("hyprctl command timed out") from exc
+    except _ProcessOutputLimitError as exc:
+        if exc.stream == "stderr":
+            raise BackendError("hyprctl error output is too large") from exc
+        raise BackendError("hyprctl output is too large") from exc
 
     stdout = proc.stdout.decode("utf-8", errors="replace")
     stderr = proc.stderr.decode("utf-8", errors="replace").strip()
