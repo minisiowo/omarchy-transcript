@@ -63,6 +63,7 @@ Item {
   property var _auxQueue: []
   property var _auxCurrent: null
   property bool _auxTimedOut: false
+  property int _historyRevision: 0
 
   signal panelRequested(string action)
   signal pasteReceived(string url)
@@ -84,11 +85,7 @@ Item {
     root.historyLimit = Logic.clampLimit(limit)
     root.configFilePresent = true
     ensureConfigDir.running = true
-    if (root.historyLimit === 0) {
-      root.historyItems = []
-    } else {
-      root.refreshHistory()
-    }
+    root.refreshHistory()
   }
 
   function _writeConfigFile() {
@@ -286,13 +283,14 @@ Item {
   // ---- Auxiliary backend actions (tracks, history, paste, copy, delete, clear, export)
 
   function refreshHistory() {
+    root._historyRevision += 1
     if (root.historyLimit === 0) {
       root.historyItems = []
       root.historyLoading = false
       return
     }
     root.historyLoading = true
-    root._enqueueAux(root._baseRequest("history"), 10000)
+    root._enqueueAux(root._baseRequest("history"), 10000, root._historyRevision)
   }
 
   function loadTracks(url) {
@@ -326,12 +324,14 @@ Item {
   function deleteEntry(itemId) {
     var id = Logic.safePlainText(itemId, 128)
     if (id === "") return
+    root._historyRevision += 1
     var req = root._baseRequest("delete")
     req.id = id
     root._enqueueAux(req, 10000)
   }
 
   function clearHistory() {
+    root._historyRevision += 1
     root._enqueueAux(root._baseRequest("clear"), 10000)
   }
 
@@ -379,9 +379,23 @@ Item {
     return true
   }
 
-  function _enqueueAux(req, timeoutMs) {
+  function _hasCurrentHistoryQueued() {
+    for (var i = 0; i < root._auxQueue.length; i++) {
+      var item = root._auxQueue[i]
+      if (item && item.req && item.req.action === "history" && item.historyRevision === root._historyRevision) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function _enqueueAux(req, timeoutMs, historyRevision) {
     var queue = root._auxQueue.slice()
-    queue.push({ req: req, timeoutMs: timeoutMs || 10000 })
+    queue.push({
+      req: req,
+      timeoutMs: timeoutMs || 10000,
+      historyRevision: historyRevision || 0
+    })
     root._auxQueue = queue
     if (!auxProcess.running) root._pumpAux()
   }
@@ -389,8 +403,29 @@ Item {
   function _pumpAux() {
     if (auxProcess.running || root._auxQueue.length === 0) return
     var queue = root._auxQueue.slice()
-    var next = queue.shift()
+    var next = null
+    var skippedHistory = false
+    while (queue.length > 0) {
+      var candidate = queue.shift()
+      if (
+        candidate && candidate.req && candidate.req.action === "history" &&
+        (root.historyLimit === 0 || candidate.historyRevision !== root._historyRevision)
+      ) {
+        skippedHistory = true
+        continue
+      }
+      next = candidate
+      break
+    }
     root._auxQueue = queue
+    if (
+      skippedHistory &&
+      (!next || !next.req || next.req.action !== "history") &&
+      !root._hasCurrentHistoryQueued()
+    ) {
+      root.historyLoading = false
+    }
+    if (!next) return
     root._auxCurrent = next
     root._auxTimedOut = false
     auxProcess.payload = JSON.stringify(next.req) + "\n"
@@ -421,7 +456,7 @@ Item {
     var req = current ? current.req : null
     var action = req ? String(req.action || "") : ""
 
-    if (action === "history") root.historyLoading = false
+    if (action === "history" && !root._hasCurrentHistoryQueued()) root.historyLoading = false
     if (action === "tracks") root.tracksLoading = false
     if (action === "export") root.exportBusy = false
     if (action === "shortcutGet") root.shortcutLoading = false
@@ -443,7 +478,12 @@ Item {
     var res = Logic.parseJsonResponse(auxProcess.stdoutText)
 
     if (action === "history") {
-      if (res.ok === true) {
+      if (
+        res.ok === true &&
+        root.historyLimit > 0 &&
+        current &&
+        current.historyRevision === root._historyRevision
+      ) {
         root.historyItems = Logic.sanitizeHistoryItems(res.items)
       }
     } else if (action === "tracks") {

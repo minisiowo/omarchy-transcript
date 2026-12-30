@@ -8,7 +8,10 @@ wl-paste, and wl-copy CLIs.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import errno
+import fcntl
 import html
 import json
 import os
@@ -19,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -413,12 +417,18 @@ def _atomic_export_bytes(path: Path, data: bytes, overwrite: bool) -> None:
         raise
 
 
+STORAGE_LOCK_FILENAME = ".history.lock"
+STORAGE_LOCK_TIMEOUT_SECONDS = 5.0
+STORAGE_LOCK_POLL_INTERVAL_SECONDS = 0.01
+
+
 class Storage:
     def __init__(
         self,
         data_dir: Path | None = None,
         runtime_dir: Path | None = None,
         config_dir: Path | None = None,
+        lock_timeout: float = STORAGE_LOCK_TIMEOUT_SECONDS,
     ) -> None:
         if data_dir is None:
             xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
@@ -436,6 +446,8 @@ class Storage:
         self.data_dir = data_dir
         self.entries_dir = data_dir / "entries"
         self.index_path = data_dir / "index.json"
+        self.lock_path = data_dir / STORAGE_LOCK_FILENAME
+        self.lock_timeout = lock_timeout
         self.runtime_dir = runtime_dir
         self.latest_path = runtime_dir / "latest.json"
         self.config_dir = config_dir
@@ -484,56 +496,136 @@ class Storage:
             return self.latest_path
         return self.entries_dir / f"{entry_id}.json"
 
-    def save_latest(self, record: dict[str, Any]) -> None:
+    def _open_lock_file(self) -> int:
+        try:
+            _ensure_private_dir(self.data_dir)
+        except OSError as exc:
+            raise BackendError("Failed to prepare history storage directory") from exc
+
+        open_flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            open_flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            open_flags |= os.O_NONBLOCK
+
+        try:
+            fd = os.open(str(self.lock_path), open_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BackendError("History lock file must not be a symbolic link") from exc
+            raise BackendError("Failed to open history lock file") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BackendError("History lock path is not a regular file")
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise BackendError("History lock file is not owned by current user")
+            os.fchmod(fd, 0o600)
+        except BackendError:
+            os.close(fd)
+            raise
+        except OSError as exc:
+            os.close(fd)
+            raise BackendError("Failed to secure history lock file") from exc
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    @contextlib.contextmanager
+    def _history_lock(self, *, shared: bool = False):
+        fd = self._open_lock_file()
+        locked = False
+        try:
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            deadline = time.monotonic() + max(0.0, float(self.lock_timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno == errno.EINTR:
+                        if time.monotonic() >= deadline:
+                            raise BackendError("Timed out waiting for history storage lock") from exc
+                        continue
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise BackendError("Failed to acquire history storage lock") from exc
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BackendError("Timed out waiting for history storage lock") from exc
+                    time.sleep(min(STORAGE_LOCK_POLL_INTERVAL_SECONDS, remaining))
+            yield
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _save_latest_unlocked(self, record: dict[str, Any]) -> None:
         _ensure_private_dir(self.runtime_dir)
         payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         _atomic_write_bytes(self.latest_path, payload, mode=0o600)
 
+    def save_latest(self, record: dict[str, Any]) -> None:
+        with self._history_lock():
+            self._save_latest_unlocked(record)
+
     def save_result(self, record: dict[str, Any], limit: int) -> str:
         """Save latest result to private runtime file, and to history if limit > 0."""
-        self.save_latest(record)
-        if limit <= 0:
-            return "latest"
+        with self._history_lock():
+            self._save_latest_unlocked(record)
+            if limit <= 0:
+                return "latest"
 
-        _ensure_private_dir(self.data_dir)
-        _ensure_private_dir(self.entries_dir)
+            _ensure_private_dir(self.data_dir)
+            _ensure_private_dir(self.entries_dir)
 
-        entry_id = record["id"]
-        entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        _atomic_write_bytes(self._entry_path(entry_id), entry_payload, mode=0o600)
+            entry_id = record["id"]
+            entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            _atomic_write_bytes(self._entry_path(entry_id), entry_payload, mode=0o600)
 
-        index = self._load_index()
-        summary = {
-            "id": entry_id,
-            "title": record["title"],
-            "channel": record["channel"],
-            "language": record["language"],
-            "date": record["date"],
-        }
-        video_id = record.get("video_id")
-        if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
-            summary["video_id"] = video_id
-        index = [item for item in index if item.get("id") != entry_id]
-        index.insert(0, summary)
+            index = self._load_index()
+            summary = {
+                "id": entry_id,
+                "title": record["title"],
+                "channel": record["channel"],
+                "language": record["language"],
+                "date": record["date"],
+            }
+            video_id = record.get("video_id")
+            if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
+                summary["video_id"] = video_id
+            index = [item for item in index if item.get("id") != entry_id]
+            index.insert(0, summary)
 
-        evicted = index[limit:]
-        index = index[:limit]
-        self._save_index(index)
+            evicted = index[limit:]
+            index = index[:limit]
+            self._save_index(index)
 
-        for old in evicted:
-            old_id = old.get("id")
-            if isinstance(old_id, str) and old_id != "latest" and ENTRY_ID_RE.match(old_id):
-                try:
-                    self._entry_path(old_id).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for old in evicted:
+                old_id = old.get("id")
+                if isinstance(old_id, str) and old_id != "latest" and ENTRY_ID_RE.match(old_id):
+                    try:
+                        self._entry_path(old_id).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
-        return entry_id
+            return entry_id
 
     def list_history(self, limit: int) -> list[dict[str, str]]:
         if limit <= 0:
             return []
-        items = self._load_index()[:limit]
+        with self._history_lock(shared=True):
+            items = self._load_index()[:limit]
         out: list[dict[str, str]] = []
         for item in items:
             entry = {
@@ -550,13 +642,14 @@ class Storage:
         return out
 
     def load_entry(self, entry_id: str) -> dict[str, Any]:
-        path = self._entry_path(entry_id)
-        if not path.is_file():
-            raise BackendError("Transcript entry not found")
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BackendError("Failed to read stored transcript") from exc
+        with self._history_lock(shared=True):
+            path = self._entry_path(entry_id)
+            if not path.is_file():
+                raise BackendError("Transcript entry not found")
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise BackendError("Failed to read stored transcript") from exc
         if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
             raise BackendError("Stored transcript is corrupted")
         return data
@@ -599,63 +692,65 @@ class Storage:
         return isinstance(data, dict) and data.get("id") == entry_id
 
     def delete_entry(self, entry_id: str) -> bool:
-        if entry_id == "latest":
-            try:
-                st = self.latest_path.lstat()
-            except FileNotFoundError as exc:
-                raise BackendError("Transcript entry not found") from exc
-            except OSError as exc:
-                raise BackendError("Failed to access latest transcript") from exc
-            if not stat.S_ISREG(st.st_mode):
+        with self._history_lock():
+            if entry_id == "latest":
+                try:
+                    st = self.latest_path.lstat()
+                except FileNotFoundError as exc:
+                    raise BackendError("Transcript entry not found") from exc
+                except OSError as exc:
+                    raise BackendError("Failed to access latest transcript") from exc
+                if not stat.S_ISREG(st.st_mode):
+                    raise BackendError("Transcript entry not found")
+                self._unlink_file(self.latest_path, "latest transcript")
+                return True
+
+            index = self._load_index()
+            new_index = [item for item in index if item.get("id") != entry_id]
+            entry_path = self._entry_path(entry_id)
+            existed = len(new_index) != len(index) or os.path.lexists(entry_path)
+            if not existed:
                 raise BackendError("Transcript entry not found")
-            self._unlink_file(self.latest_path, "latest transcript")
-            return True
 
-        index = self._load_index()
-        new_index = [item for item in index if item.get("id") != entry_id]
-        entry_path = self._entry_path(entry_id)
-        existed = len(new_index) != len(index) or os.path.lexists(entry_path)
-        if not existed:
-            raise BackendError("Transcript entry not found")
+            if os.path.lexists(entry_path):
+                self._unlink_file(entry_path, "transcript entry")
+            if self.index_path.exists() or new_index:
+                try:
+                    self._save_index(new_index)
+                except OSError as exc:
+                    raise BackendError("Failed to update history index") from exc
 
-        if os.path.lexists(entry_path):
-            self._unlink_file(entry_path, "transcript entry")
-        if self.index_path.exists() or new_index:
-            try:
-                self._save_index(new_index)
-            except OSError as exc:
-                raise BackendError("Failed to update history index") from exc
-
-        latest_removed = False
-        if self._latest_matches_id(entry_id):
-            self._unlink_file(self.latest_path, "latest transcript")
-            latest_removed = True
-        return latest_removed
+            latest_removed = False
+            if self._latest_matches_id(entry_id):
+                self._unlink_file(self.latest_path, "latest transcript")
+                latest_removed = True
+            return latest_removed
 
     def clear_history(self) -> None:
-        if self.entries_dir.is_dir():
-            try:
-                children = list(self.entries_dir.iterdir())
-            except OSError as exc:
-                raise BackendError("Failed to list history directory") from exc
-            for child in children:
-                if self._is_owned_entry_file(child):
-                    self._unlink_file(child, "transcript entry")
+        with self._history_lock():
+            if self.entries_dir.is_dir():
+                try:
+                    children = list(self.entries_dir.iterdir())
+                except OSError as exc:
+                    raise BackendError("Failed to list history directory") from exc
+                for child in children:
+                    if self._is_owned_entry_file(child):
+                        self._unlink_file(child, "transcript entry")
 
-        if self.index_path.exists():
-            try:
-                self._save_index([])
-            except OSError as exc:
-                raise BackendError("Failed to clear history index") from exc
+            if self.index_path.exists():
+                try:
+                    self._save_index([])
+                except OSError as exc:
+                    raise BackendError("Failed to clear history index") from exc
 
-        try:
-            st = self.latest_path.lstat()
-        except FileNotFoundError:
-            st = None
-        except OSError as exc:
-            raise BackendError("Failed to access latest transcript") from exc
-        if st is not None and stat.S_ISREG(st.st_mode):
-            self._unlink_file(self.latest_path, "latest transcript")
+            try:
+                st = self.latest_path.lstat()
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                raise BackendError("Failed to access latest transcript") from exc
+            if st is not None and stat.S_ISREG(st.st_mode):
+                self._unlink_file(self.latest_path, "latest transcript")
 
 
 # ---------------------------------------------------------------------------
