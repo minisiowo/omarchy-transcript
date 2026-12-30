@@ -124,7 +124,7 @@ KeyboardPanel {
   onOpenChanged: {
     if (open) {
       root._syncSettingsFields()
-      if (root.service && root.service.historyLimit > 0) {
+      if (root.service) {
         root.service.refreshHistory()
       }
       Qt.callLater(function() {

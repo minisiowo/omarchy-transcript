@@ -33,9 +33,7 @@ function loadLogic() {
     "normalizeShortcutChord",
     "scriptPathFromUrl",
     "isHistoryMutationAction",
-    "hasPendingHistoryMutation",
     "shouldSkipQueuedHistory",
-    "shouldRefreshAfterAuxOutcome",
     "planJobCompletion",
     "reconcileHistoryResponse"
   ]
@@ -153,150 +151,47 @@ test("normalizeShortcutChord canonicalizes valid chords and rejects unsafe input
   }
 })
 
-test("hasPendingHistoryMutation detects active or queued delete/clear mutations", () => {
+test("isHistoryMutationAction identifies delete and clear only", () => {
   assert.equal(Logic.isHistoryMutationAction("delete"), true)
   assert.equal(Logic.isHistoryMutationAction("clear"), true)
-  assert.equal(Logic.isHistoryMutationAction("history"), false)
-  assert.equal(Logic.isHistoryMutationAction("tracks"), false)
-
-  assert.equal(Logic.hasPendingHistoryMutation(null, []), false)
-  assert.equal(
-    Logic.hasPendingHistoryMutation({ req: { action: "tracks" } }, [{ req: { action: "history" } }]),
-    false
-  )
-  assert.equal(
-    Logic.hasPendingHistoryMutation({ req: { action: "delete" } }, []),
-    true
-  )
-  assert.equal(
-    Logic.hasPendingHistoryMutation({ req: { action: "tracks" } }, [{ req: { action: "clear" } }]),
-    true
-  )
-})
-
-test("shouldSkipQueuedHistory skips stale revisions and limit-0 non-reconcile refreshes", () => {
-  const nonHistory = { req: { action: "delete" }, historyRevision: 0, reconcileLatest: false }
-  assert.equal(Logic.shouldSkipQueuedHistory(nonHistory, 5, 0), false)
-
-  const stale = { req: { action: "history" }, historyRevision: 2, reconcileLatest: true }
-  assert.equal(Logic.shouldSkipQueuedHistory(stale, 3, 20), true)
-
-  const currentLimitZeroNoReconcile = { req: { action: "history" }, historyRevision: 3, reconcileLatest: false }
-  assert.equal(Logic.shouldSkipQueuedHistory(currentLimitZeroNoReconcile, 3, 0), true)
-
-  const currentLimitZeroReconcile = { req: { action: "history" }, historyRevision: 3, reconcileLatest: true }
-  assert.equal(Logic.shouldSkipQueuedHistory(currentLimitZeroReconcile, 3, 0), false)
-
-  const currentNormal = { req: { action: "history" }, historyRevision: 3, reconcileLatest: false }
-  assert.equal(Logic.shouldSkipQueuedHistory(currentNormal, 3, 1), false)
-})
-
-test("shouldRefreshAfterAuxOutcome refreshes after failed and timed-out delete/clear without looping", () => {
-  // Finding 1: failed and timed-out mutations must request a fresh history & latest refresh.
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("delete", true, false, false), {
-    refresh: true,
-    reconcileLatest: false
-  })
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("delete", true, false, true), {
-    refresh: true,
-    reconcileLatest: true
-  })
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("delete", false, false, false), {
-    refresh: true,
-    reconcileLatest: true
-  })
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("delete", false, true, false), {
-    refresh: true,
-    reconcileLatest: true
-  })
-
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("clear", true, false, false), {
-    refresh: false,
-    reconcileLatest: false
-  })
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("clear", false, false, false), {
-    refresh: true,
-    reconcileLatest: true
-  })
-  assert.deepEqual(Logic.shouldRefreshAfterAuxOutcome("clear", false, true, false), {
-    refresh: true,
-    reconcileLatest: true
-  })
-
-  // Non-mutation actions (especially history itself) must never trigger follow-up refreshes.
-  for (const action of ["history", "tracks", "paste", "copy", "export", "shortcutGet", "shortcutSet"]) {
-    for (const [ok, timedOut] of [[true, false], [false, false], [false, true]]) {
-      assert.deepEqual(
-        Logic.shouldRefreshAfterAuxOutcome(action, ok, timedOut, true),
-        { refresh: false, reconcileLatest: false },
-        `unexpected refresh for ${action} ok=${ok} timedOut=${timedOut}`
-      )
-    }
+  for (const action of ["history", "tracks", "paste", "copy", "export", "shortcutGet", "shortcutSet", ""]) {
+    assert.equal(Logic.isHistoryMutationAction(action), false, `expected false for ${action}`)
   }
 })
 
-test("planJobCompletion defers latest/manualCopy to storage reconciliation after overlapping mutations", () => {
-  // Normal completion (no overlap) sets latest immediately and skips history when limit === 0.
-  assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: false, title: "Video A" }, 0, false),
-    {
-      latestAvailable: true,
-      latestTitle: "Video A",
-      notifyTitle: "Video A",
-      statusKind: "manualCopy",
-      notifyKind: "manualCopy",
-      startSuccessTimer: false,
-      refreshHistory: false,
-      reconcileLatest: false,
-      deferManualCopy: false
-    }
-  )
+test("shouldSkipQueuedHistory skips only stale history revisions regardless of historyLimit", () => {
+  const nonHistory = { req: { action: "delete" }, historyRevision: 0 }
+  assert.equal(Logic.shouldSkipQueuedHistory(nonHistory, 5), false)
 
+  const stale = { req: { action: "history" }, historyRevision: 2 }
+  assert.equal(Logic.shouldSkipQueuedHistory(stale, 3), true)
+
+  const current = { req: { action: "history" }, historyRevision: 3 }
+  assert.equal(Logic.shouldSkipQueuedHistory(current, 3), false)
+})
+
+test("planJobCompletion separates auto-copy from deferred manual-copy without conditional branches", () => {
   assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: true, title: "Video A" }, 5, false),
+    Logic.planJobCompletion({ ok: true, copied: true, title: "Video A" }),
     {
-      latestAvailable: true,
-      latestTitle: "Video A",
-      notifyTitle: "Video A",
       statusKind: "success",
       notifyKind: "copied",
+      notifyTitle: "Video A",
       startSuccessTimer: true,
-      refreshHistory: true,
-      reconcileLatest: false,
-      deferManualCopy: false
+      pendingManualCopy: false,
+      pendingManualCopyTitle: ""
     }
   )
 
-  // Finding 2: overlapping mutation + copied:false must NOT restore latestAvailable/manualCopy prematurely,
-  // even when historyLimit === 0.
   assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: false, title: "Cleared Video" }, 0, true),
+    Logic.planJobCompletion({ ok: true, copied: false, title: "Video B" }),
     {
-      latestAvailable: false,
-      latestTitle: "",
-      notifyTitle: "Cleared Video",
       statusKind: "idle",
       notifyKind: "",
+      notifyTitle: "",
       startSuccessTimer: false,
-      refreshHistory: true,
-      reconcileLatest: true,
-      deferManualCopy: true
-    }
-  )
-
-  // Overlapping mutation + copied:true still reports clipboard success, but defers latestAvailable to storage.
-  assert.deepEqual(
-    Logic.planJobCompletion({ ok: true, copied: true, title: "Copied Then Cleared" }, 0, true),
-    {
-      latestAvailable: false,
-      latestTitle: "",
-      notifyTitle: "Copied Then Cleared",
-      statusKind: "success",
-      notifyKind: "copied",
-      startSuccessTimer: true,
-      refreshHistory: true,
-      reconcileLatest: true,
-      deferManualCopy: false
+      pendingManualCopy: true,
+      pendingManualCopyTitle: "Video B"
     }
   )
 })
@@ -311,9 +206,10 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         latestAvailable: false,
         latestTitle: "",
         statusKind: "idle",
-        pendingManualCopy: true
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
       },
-      { historyRevision: 3, reconcileLatest: true },
+      { historyRevision: 3 },
       { ok: true, items: [], latestAvailable: false, latestTitle: "" }
     ),
     { apply: false, clearPendingManualCopy: false }
@@ -328,16 +224,17 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         latestAvailable: false,
         latestTitle: "",
         statusKind: "idle",
-        pendingManualCopy: true
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
       },
-      { historyRevision: 4, reconcileLatest: true },
+      { historyRevision: 4 },
       { ok: false, error: "locked" }
     ),
     { apply: false, clearPendingManualCopy: true }
   )
 
-  // Finding 2 (Order 2): clear happened after save_result -> storage reports latestAvailable:false ->
-  // manualCopy is NOT restored.
+  // Clear happened after save_result -> storage reports latestAvailable:false ->
+  // manualCopy is NOT promoted.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
       {
@@ -346,9 +243,10 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         latestAvailable: false,
         latestTitle: "",
         statusKind: "idle",
-        pendingManualCopy: true
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
       },
-      { historyRevision: 5, reconcileLatest: true },
+      { historyRevision: 5 },
       { ok: true, items: [], latestAvailable: false, latestTitle: "" }
     ),
     {
@@ -363,7 +261,7 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // Finding 2 (Order 1): clear/delete happened before save_result -> storage confirms latestAvailable:true ->
+  // Storage confirms latest record is still that job's result ->
   // promotes idle -> manualCopy even when historyLimit === 0.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
@@ -373,9 +271,10 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
         latestAvailable: false,
         latestTitle: "",
         statusKind: "idle",
-        pendingManualCopy: true
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
       },
-      { historyRevision: 5, reconcileLatest: true },
+      { historyRevision: 5 },
       { ok: true, items: [{ id: "ignored_at_0", title: "X" }], latestAvailable: true, latestTitle: "Video B" }
     ),
     {
@@ -390,19 +289,101 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
+  // External replacement of latest.json with a different title does not promote manualCopy for B.
+  assert.deepEqual(
+    Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 5,
+        historyLimit: 0,
+        latestAvailable: false,
+        latestTitle: "",
+        statusKind: "idle",
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
+      },
+      { historyRevision: 5 },
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video Z" }
+    ),
+    {
+      apply: true,
+      items: [],
+      latestAvailable: true,
+      latestTitle: "Video Z",
+      statusKind: "idle",
+      latestCleared: false,
+      notifyManualCopy: false,
+      clearPendingManualCopy: true
+    }
+  )
+
+  // Existing manualCopy banner is kept when latest record still matches (e.g., non-latest deleted),
+  // and cleared if latest record was replaced externally.
+  assert.deepEqual(
+    Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 6,
+        historyLimit: 5,
+        latestAvailable: true,
+        latestTitle: "Video B",
+        statusKind: "manualCopy",
+        pendingManualCopy: false,
+        pendingManualCopyTitle: ""
+      },
+      { historyRevision: 6 },
+      { ok: true, items: [{ id: "1734882859000_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B" }], latestAvailable: true, latestTitle: "Video B" }
+    ),
+    {
+      apply: true,
+      items: [{ id: "1734882859000_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B", channel: "", language: "", date: "" }],
+      latestAvailable: true,
+      latestTitle: "Video B",
+      statusKind: "manualCopy",
+      latestCleared: false,
+      notifyManualCopy: false,
+      clearPendingManualCopy: false
+    }
+  )
+
+  assert.deepEqual(
+    Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 7,
+        historyLimit: 5,
+        latestAvailable: true,
+        latestTitle: "Video B",
+        statusKind: "manualCopy",
+        pendingManualCopy: false,
+        pendingManualCopyTitle: ""
+      },
+      { historyRevision: 7 },
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video Z" }
+    ),
+    {
+      apply: true,
+      items: [],
+      latestAvailable: true,
+      latestTitle: "Video Z",
+      statusKind: "idle",
+      latestCleared: false,
+      notifyManualCopy: false,
+      clearPendingManualCopy: false
+    }
+  )
+
   // Failed delete("latest") when latest.json is already gone: clears latestAvailable and emits latestCleared,
   // while preserving statusKind === "error".
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
       {
-        historyRevision: 6,
+        historyRevision: 8,
         historyLimit: 0,
         latestAvailable: true,
         latestTitle: "Stale Title",
         statusKind: "error",
-        pendingManualCopy: false
+        pendingManualCopy: false,
+        pendingManualCopyTitle: ""
       },
-      { historyRevision: 6, reconcileLatest: true },
+      { historyRevision: 8 },
       { ok: true, items: [], latestAvailable: false, latestTitle: "" }
     ),
     {
@@ -417,18 +398,50 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
     }
   )
 
-  // External disappearance of latest.json while manualCopy banner is shown resets statusKind to idle.
+  // Canceled and error statuses after post-save eviction update items/latest while preserving statusKind,
+  // and clamp items to historyLimit.
+  for (const statusKind of ["error", "canceled", "busy"]) {
+    const res = Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 9,
+        historyLimit: 1,
+        latestAvailable: true,
+        latestTitle: "Video A",
+        statusKind,
+        pendingManualCopy: false,
+        pendingManualCopyTitle: ""
+      },
+      { historyRevision: 9 },
+      {
+        ok: true,
+        items: [
+          { id: "1734882859001_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B" },
+          { id: "1734882859000_AAAAAAAAAAA_abcdef", video_id: "AAAAAAAAAAA", title: "Video A" }
+        ],
+        latestAvailable: true,
+        latestTitle: "Video B"
+      }
+    )
+    assert.equal(res.apply, true)
+    assert.deepEqual(res.items.map((x) => x.title), ["Video B"])
+    assert.equal(res.latestAvailable, true)
+    assert.equal(res.latestTitle, "Video B")
+    assert.equal(res.statusKind, statusKind)
+  }
+
+  // Disappearance of latest.json while manualCopy banner is shown resets statusKind to idle.
   assert.deepEqual(
     Logic.reconcileHistoryResponse(
       {
-        historyRevision: 7,
+        historyRevision: 10,
         historyLimit: 5,
         latestAvailable: true,
         latestTitle: "Gone",
         statusKind: "manualCopy",
-        pendingManualCopy: false
+        pendingManualCopy: false,
+        pendingManualCopyTitle: ""
       },
-      { historyRevision: 7, reconcileLatest: false },
+      { historyRevision: 10 },
       { ok: true, items: [], latestAvailable: false, latestTitle: "" }
     ),
     {
@@ -442,45 +455,4 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
       clearPendingManualCopy: false
     }
   )
-})
-
-test("Finding 1 scenario: failed delete after limit-1 eviction schedules recovery refresh", () => {
-  // Initial state: limit 1, A visible, tracks running; fetch B finishes and queues history rev 2.
-  let rev = 2
-  const queuedHistory = { req: { action: "history" }, historyRevision: 2, reconcileLatest: false }
-
-  // User deletes still-visible A -> bumps revision to 3.
-  rev += 1
-  assert.equal(Logic.shouldSkipQueuedHistory(queuedHistory, rev, 1), true)
-
-  // delete(A) fails because B already evicted A.
-  const followUp = Logic.shouldRefreshAfterAuxOutcome("delete", false, false, false)
-  assert.equal(followUp.refresh, true)
-  assert.equal(followUp.reconcileLatest, true)
-
-  // Recovery refresh runs at rev 4 and replaces A with B while keeping error status.
-  rev += 1
-  const recoveryEntry = { req: { action: "history" }, historyRevision: rev, reconcileLatest: followUp.reconcileLatest }
-  assert.equal(Logic.shouldSkipQueuedHistory(recoveryEntry, rev, 1), false)
-
-  const reconciled = Logic.reconcileHistoryResponse(
-    {
-      historyRevision: rev,
-      historyLimit: 1,
-      latestAvailable: true,
-      latestTitle: "Video B",
-      statusKind: "error",
-      pendingManualCopy: false
-    },
-    recoveryEntry,
-    {
-      ok: true,
-      items: [{ id: "1734882859000_BBBBBBBBBBB_abcdef", video_id: "BBBBBBBBBBB", title: "Video B" }],
-      latestAvailable: true,
-      latestTitle: "Video B"
-    }
-  )
-  assert.equal(reconciled.apply, true)
-  assert.deepEqual(reconciled.items.map((x) => x.title), ["Video B"])
-  assert.equal(reconciled.statusKind, "error")
 })

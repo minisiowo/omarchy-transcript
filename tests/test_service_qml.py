@@ -876,6 +876,939 @@ ShellRoot {
         self.assertEqual(res_del["statusKind"], "idle")
         self.assertEqual(res_del["historyTitles"], ["Video A"])
 
+    def _install_python_shim(self, root: Path, delay_hook: str) -> None:
+        real_python = sys.executable
+        shim = (
+            f"#!{real_python}\n"
+            "import json, os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            f"REAL_PYTHON = {real_python!r}\n"
+            "if len(sys.argv) < 2 or Path(sys.argv[1]).name != 'transcript.py':\n"
+            "    os.execv(REAL_PYTHON, [REAL_PYTHON, *sys.argv[1:]])\n"
+            "raw_in = sys.stdin.buffer.read()\n"
+            "try:\n"
+            "    req = json.loads(raw_in.decode('utf-8'))\n"
+            "except Exception:\n"
+            "    req = {}\n"
+            "root = Path(__file__).resolve().parent.parent\n"
+            "proc = subprocess.run([REAL_PYTHON, *sys.argv[1:]], input=raw_in, capture_output=True)\n"
+            f"{delay_hook}\n"
+            "sys.stdout.buffer.write(proc.stdout)\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stderr.buffer.write(proc.stderr)\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.exit(proc.returncode)\n"
+        )
+        shim_path = root / "bin" / "python3"
+        shim_path.write_text(shim, encoding="utf-8")
+        shim_path.chmod(0o755)
+
+    def test_blocker_a_delayed_delete_response_after_fetch_at_limit_zero(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        delay_hook = """
+if req.get("action") == "delete":
+    (root / "delete.on_disk").write_text("1")
+    deadline = time.monotonic() + 8
+    while not (root / "release_delete.gate").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+        for manual_copy in (False, True):
+            with self.subTest(manual_copy=manual_copy):
+                if manual_copy:
+                    fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+# Fetch A: pastes 1 & 2 match (copied:true). Fetch B: pastes 3 & 4 differ (copied:false).
+sys.stdout.write("clip-changed" if n == 4 else "clip-same")
+"""
+                else:
+                    fake_wl_paste = "import sys; sys.stdout.write('clip-same')"
+
+                shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+
+  Process {
+    id: waitDeleteOnDisk
+    command: ["test", "-f", "__ROOT__/delete.on_disk"]
+    onExited: function(code) {
+      if (code === 0 && phase === 2) {
+        phase = 3
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseDelete; command: ["touch", "__ROOT__/release_delete.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.deleteEntry("latest")
+      } else if (phase === 2 && !waitDeleteOnDisk.running) {
+        waitDeleteOnDisk.running = true
+      } else if (phase === 3 && !svc.busy) {
+        phase = 4
+        releaseDelete.running = true
+      } else if (
+        phase === 4 &&
+        !releaseDelete.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        console.log("TEST_RESULT=" + JSON.stringify({
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+                res, root = self._run_qml_scenario(
+                    shell_qml,
+                    fake_ytdlp=fake_ytdlp,
+                    fake_wl_paste=fake_wl_paste,
+                    before_run=lambda r: self._install_python_shim(r, delay_hook),
+                )
+                latest_data = json.loads((root / "runtime" / "omarchy-transcript" / "latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(latest_data["title"], "Video B")
+                self.assertTrue(res["latestAvailable"])
+                self.assertEqual(res["latestTitle"], "Video B")
+                self.assertEqual(res["historyTitles"], [])
+                if manual_copy:
+                    self.assertEqual(res["statusKind"], "manualCopy")
+                    flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+                    self.assertIn("notify.manualCopy.title", flat_notifs)
+                else:
+                    self.assertEqual(res["statusKind"], "success")
+
+    def test_blocker_b_delayed_history_after_failed_delete_and_manual_copy_at_limit_zero(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    print(json.dumps({
+        "id": vid, "title": "Video B", "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Hello B"}]}]
+}))
+sys.exit(0)
+"""
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-1" if n == 1 else "clip-2")
+"""
+        delay_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 1:
+        (root / "history1.on_disk").write_text("1")
+        deadline = time.monotonic() + 8
+        while not (root / "release_history1.gate").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+
+  Process {
+    id: waitHistory1
+    command: ["test", "-f", "__ROOT__/history1.on_disk"]
+    onExited: function(code) {
+      if (code === 0 && phase === 1) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseHistory1; command: ["touch", "__ROOT__/release_history1.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        // Fails because latest.json does not exist yet; triggers history refresh #1.
+        svc.deleteEntry("latest")
+      } else if (phase === 1 && !waitHistory1.running) {
+        waitHistory1.running = true
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseHistory1.running = true
+      } else if (
+        phase === 3 &&
+        !releaseHistory1.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            before_run=lambda r: self._install_python_shim(r, delay_hook),
+        )
+        latest_data = json.loads((root / "runtime" / "omarchy-transcript" / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest_data["title"], "Video B")
+        self.assertTrue(res["latestAvailable"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["statusKind"], "manualCopy")
+        self.assertEqual(res["historyTitles"], [])
+        flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+        self.assertIn("notify.manualCopy.title", flat_notifs)
+
+    def test_post_save_failure_and_cancel_refresh_evicted_history_at_limit_one(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Subcase 1: wl-copy fails after B already saved and evicted A at limit 1.
+        fake_wl_copy_fail_second = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "copy.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdin.read()
+if n >= 2:
+    sys.stderr.write("clipboard unavailable\\n")
+    sys.exit(1)
+"""
+        shell_qml_fail = """
+import QtQuick
+import Quickshell
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 1
+  }
+  property int phase: 0
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (phase === 1 && !svc.busy && svc.historyItems.length === 1 && !svc.historyLoading) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (
+        phase === 2 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 3
+        console.log("TEST_RESULT=" + JSON.stringify({
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          lastError: svc.lastError
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_fail, root_fail = self._run_qml_scenario(
+            shell_qml_fail,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            fake_wl_copy=fake_wl_copy_fail_second,
+        )
+        index_data = json.loads((root_fail / "data" / "omarchy-transcript" / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual([x["title"] for x in index_data], ["Video B"])
+        self.assertEqual(res_fail["historyTitles"], ["Video B"])
+        self.assertTrue(res_fail["latestAvailable"])
+        self.assertEqual(res_fail["latestTitle"], "Video B")
+        self.assertEqual(res_fail["statusKind"], "error")
+        self.assertNotEqual(res_fail["lastError"], "")
+
+        # Subcase 2: job canceled during wl-copy after B already saved and evicted A at limit 1.
+        fake_wl_copy_hang_second = """
+import sys, time
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "copy.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdin.read()
+if n >= 2:
+    (root / "in_second_copy").write_text("1")
+    time.sleep(8)
+"""
+        shell_qml_cancel = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 1
+  }
+  property int phase: 0
+
+  Process {
+    id: waitSecondCopy
+    command: ["test", "-f", "__ROOT__/in_second_copy"]
+    onExited: function(code) {
+      if (code === 0 && phase === 2) {
+        phase = 3
+        svc.cancelJob()
+      }
+    }
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (phase === 1 && !svc.busy && svc.historyItems.length === 1 && !svc.historyLoading) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !waitSecondCopy.running) {
+        waitSecondCopy.running = true
+      } else if (
+        phase === 3 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_cancel, root_cancel = self._run_qml_scenario(
+            shell_qml_cancel,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            fake_wl_copy=fake_wl_copy_hang_second,
+        )
+        index_cancel = json.loads((root_cancel / "data" / "omarchy-transcript" / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual([x["title"] for x in index_cancel], ["Video B"])
+        self.assertEqual(res_cancel["historyTitles"], ["Video B"])
+        self.assertTrue(res_cancel["latestAvailable"])
+        self.assertEqual(res_cancel["latestTitle"], "Video B")
+        self.assertEqual(res_cancel["statusKind"], "canceled")
+
+    def test_two_queued_mutations_reconcile_final_state_and_manual_copy_banner(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+titles = {"AAAAAAAAAAA": "Video A", "BBBBBBBBBBB": "Video B", "CCCCCCCCCCC": "Video C"}
+if "--dump-single-json" in args:
+    print(json.dumps({
+        "id": vid, "title": titles[vid], "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Fetch A & B copy automatically; Fetch C changes clipboard so it ends in manualCopy.
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-changed" if n == 6 else "clip-same")
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+    onLatestCleared: clearedCount += 1
+  }
+  property int phase: 0
+  property int clearedCount: 0
+  property string idA: ""
+  property string idB: ""
+  property string idC: ""
+  property var afterTwoDeletes: null
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (phase === 1 && !svc.busy && !svc.historyLoading && svc.historyItems.length === 1) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy && !svc.historyLoading && svc.historyItems.length === 2) {
+        phase = 3
+        svc.fetchUrl("https://www.youtube.com/watch?v=CCCCCCCCCCC", "")
+      } else if (
+        phase === 3 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 3 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        for (var i = 0; i < svc.historyItems.length; i++) {
+          var item = svc.historyItems[i]
+          if (item.title === "Video A") idA = item.id
+          if (item.title === "Video B") idB = item.id
+          if (item.title === "Video C") idC = item.id
+        }
+        phase = 4
+        // Queue two mutations back-to-back removing non-latest entries A and B.
+        svc.deleteEntry(idA)
+        svc.deleteEntry(idB)
+      } else if (
+        phase === 4 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        afterTwoDeletes = {
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          clearedCount: clearedCount
+        }
+        phase = 5
+        // Now delete the latest entry C; manualCopy banner must disappear and latestCleared fire.
+        svc.deleteEntry(idC)
+      } else if (
+        phase === 5 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          afterTwoDeletes: afterTwoDeletes,
+          afterDeleteLatest: {
+            historyTitles: svc.historyItems.map(function(x) { return x.title }),
+            latestAvailable: svc.latestAvailable,
+            latestTitle: svc.latestTitle,
+            statusKind: svc.statusKind,
+            clearedCount: clearedCount
+          }
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+        )
+        self.assertEqual(
+            res["afterTwoDeletes"],
+            {
+                "historyTitles": ["Video C"],
+                "latestAvailable": True,
+                "latestTitle": "Video C",
+                "statusKind": "manualCopy",
+                "clearedCount": 0,
+            },
+        )
+        self.assertEqual(
+            res["afterDeleteLatest"],
+            {
+                "historyTitles": [],
+                "latestAvailable": False,
+                "latestTitle": "",
+                "statusKind": "idle",
+                "clearedCount": 1,
+            },
+        )
+
+    def test_job_starting_while_refresh_in_flight(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Hold the 2nd history call (triggered right before Fetch B starts) until Fetch B completes.
+        delay_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 2:
+        (root / "history2.on_disk").write_text("1")
+        deadline = time.monotonic() + 8
+        while not (root / "release_history2.gate").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+  }
+  property int phase: 0
+
+  Process {
+    id: waitHistory2
+    command: ["test", "-f", "__ROOT__/history2.on_disk"]
+    onExited: function(code) {
+      if (code === 0 && phase === 2) {
+        phase = 3
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseHistory2; command: ["touch", "__ROOT__/release_history2.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 1 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.refreshHistory()
+      } else if (phase === 2 && !waitHistory2.running) {
+        waitHistory2.running = true
+      } else if (phase === 3 && !svc.busy) {
+        phase = 4
+        releaseHistory2.running = true
+      } else if (
+        phase === 4 &&
+        !releaseHistory2.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        console.log("TEST_RESULT=" + JSON.stringify({
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=lambda r: self._install_python_shim(r, delay_hook),
+        )
+        self.assertEqual(res["historyTitles"], ["Video B", "Video A"])
+        self.assertTrue(res["latestAvailable"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["statusKind"], "success")
+
+    def test_settings_changing_history_limit_interleaved_with_refresh(self) -> None:
+        fake_ytdlp = """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+if "--dump-single-json" in args:
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Fetch A copies automatically; Fetch B finishes with manualCopy.
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-changed" if n == 4 else "clip-same")
+"""
+        # Hold the 3rd history call (limit=5) until saveSettings changes historyLimit to 0.
+        delay_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 3:
+        (root / "history3.on_disk").write_text("1")
+        deadline = time.monotonic() + 8
+        while not (root / "release_history3.gate").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+  }
+  property int phase: 0
+  property var atLimit0: null
+  property var atLimit1: null
+
+  Process {
+    id: waitHistory3
+    command: ["test", "-f", "__ROOT__/history3.on_disk"]
+    onExited: function(code) {
+      if (code === 0 && phase === 3) {
+        phase = 4
+        // Change historyLimit from 5 -> 0 while limit-5 refresh is in flight.
+        svc.saveSettings("en", false, 0)
+        releaseHistory3.running = true
+      }
+    }
+  }
+  Process { id: releaseHistory3; command: ["touch", "__ROOT__/release_history3.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (phase === 1 && !svc.busy && !svc.historyLoading && svc.historyItems.length === 1) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (
+        phase === 2 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 2 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 3
+        svc.refreshHistory()
+      } else if (phase === 3 && !waitHistory3.running) {
+        waitHistory3.running = true
+      } else if (
+        phase === 4 &&
+        !releaseHistory3.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        atLimit0 = {
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind
+        }
+        phase = 5
+        svc.saveSettings("en", false, 1)
+      } else if (
+        phase === 5 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        atLimit1 = {
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind
+        }
+        phase = 6
+        svc.saveSettings("en", false, 5)
+      } else if (
+        phase === 6 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 7
+        console.log("TEST_RESULT=" + JSON.stringify({
+          atLimit0: atLimit0,
+          atLimit1: atLimit1,
+          atLimit5: {
+            historyTitles: svc.historyItems.map(function(x) { return x.title }),
+            latestAvailable: svc.latestAvailable,
+            latestTitle: svc.latestTitle,
+            statusKind: svc.statusKind
+          }
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            before_run=lambda r: self._install_python_shim(r, delay_hook),
+        )
+        self.assertEqual(
+            res["atLimit0"],
+            {
+                "historyTitles": [],
+                "latestAvailable": True,
+                "latestTitle": "Video B",
+                "statusKind": "manualCopy",
+            },
+        )
+        self.assertEqual(
+            res["atLimit1"],
+            {
+                "historyTitles": ["Video B"],
+                "latestAvailable": True,
+                "latestTitle": "Video B",
+                "statusKind": "manualCopy",
+            },
+        )
+        self.assertEqual(
+            res["atLimit5"],
+            {
+                "historyTitles": ["Video B", "Video A"],
+                "latestAvailable": True,
+                "latestTitle": "Video B",
+                "statusKind": "manualCopy",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
