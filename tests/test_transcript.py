@@ -813,18 +813,26 @@ class TestSubprocessAndCliContract(unittest.TestCase):
 
     def test_cookies_file_passed_only_when_present(self) -> None:
         client = transcript.YtDlpClient(self.storage)
-        cmd_no_cookies = client._base_cmd()
-        self.assertIn("--ignore-config", cmd_no_cookies)
-        self.assertIn("--no-cookies-from-browser", cmd_no_cookies)
-        self.assertNotIn("--cookies", cmd_no_cookies)
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.root / "xdg_config")
+        env.pop("OMARCHY_TRANSCRIPT_COOKIES", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with client._prepared_base_cmd() as cmd_no_cookies:
+                self.assertIn("--ignore-config", cmd_no_cookies)
+                self.assertIn("--no-cookies-from-browser", cmd_no_cookies)
+                self.assertNotIn("--cookies", cmd_no_cookies)
 
-        self.storage.config_dir.mkdir(parents=True, exist_ok=True)
-        cookies_path = self.storage.config_dir / "cookies.txt"
-        cookies_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
-        cmd_with_cookies = client._base_cmd()
-        self.assertIn("--cookies", cmd_with_cookies)
-        self.assertIn(str(cookies_path), cmd_with_cookies)
-        self.assertIn("--no-cookies-from-browser", cmd_with_cookies)
+            self.storage.config_dir.mkdir(parents=True, exist_ok=True)
+            cookies_path = self.storage.config_dir / "cookies.txt"
+            cookies_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            cookies_path.chmod(0o600)
+            with client._prepared_base_cmd() as cmd_with_cookies:
+                self.assertIn("--cookies", cmd_with_cookies)
+                self.assertIn("--no-cookies-from-browser", cmd_with_cookies)
+                staged_path = Path(cmd_with_cookies[cmd_with_cookies.index("--cookies") + 1])
+                self.assertNotEqual(staged_path, cookies_path)
+                self.assertTrue(staged_path.is_file())
+            self.assertFalse(staged_path.exists())
 
     def test_cli_stdin_stdout_compact_json_with_fake_binaries(self) -> None:
         """End-to-end subprocess test using isolated fake wl-paste/wl-copy/yt-dlp."""

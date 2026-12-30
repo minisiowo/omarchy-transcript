@@ -96,11 +96,13 @@ Settings are stored in `~/.config/omarchy/transcript/config.json` (falling back 
 - **No background clipboard polling**: The clipboard is read only when you invoke an action — Quick Copy, clicking Paste, **and** starting a manual fetch from the panel. Manual fetches read the clipboard once before starting and once after finishing so your clipboard is left untouched if you copy something else while a fetch is running.
 - **Clipboard safety**: Empty transcripts are rejected. If the clipboard changed during a fetch, the finished transcript stays available in the panel for manual copy or `.md` export.
 - **Local storage**: Markdown exports are created with owner-only permissions. History is stored under `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript` with `0700` directories and `0600` files. The latest cached result (`latest.json`) lives in `${XDG_RUNTIME_DIR}/omarchy-transcript` (falling back to `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript/runtime`).
-- **Cookies**: The plugin does not extract cookies from a browser. Treat cookie files like passwords. Only use a dedicated copy, since `yt-dlp` can update the file. For age-restricted or member-only videos, you may place a Netscape-format `cookies.txt` outside the repository in the first matching location:
+- **Cookies**: The plugin does not extract cookies from a browser. Treat cookie files like passwords. For age-restricted or member-only videos, you may place a Netscape-format `cookies.txt` outside the repository in the first matching location:
   1. `OMARCHY_TRANSCRIPT_COOKIES` environment variable
   2. `${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-transcript/cookies.txt`
   3. `${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/transcript/cookies.txt`
   4. `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-transcript/cookies.txt`
+
+  Cookie files must be regular files (not symlinks), owned by your user, and restricted to owner-only permissions (`chmod 600 cookies.txt`); unsafe files are rejected. The backend copies the validated file to a private `0600` temporary file under the runtime directory for `yt-dlp`, deletes the copy immediately afterward, and never writes back to your original file.
 - **Safe rendering**: Video titles, channel names, track labels, and errors are sanitized before being sent to notifications or tooltips.
 
 ## Fallback & Limits

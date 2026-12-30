@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,7 @@ MAX_URL_LENGTH = 2048
 MAX_PATH_LENGTH = 4096
 MAX_YTDLP_JSON_BYTES = 20 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 10 * 1024 * 1024
+MAX_COOKIES_BYTES = 1 * 1024 * 1024
 YTDLP_TIMEOUT_SECONDS = 30
 SUBTITLE_HTTP_TIMEOUT_SECONDS = 15
 CLIPBOARD_TIMEOUT_SECONDS = 5
@@ -452,7 +454,7 @@ class Storage:
         self.latest_path = runtime_dir / "latest.json"
         self.config_dir = config_dir
 
-    def find_cookies_file(self) -> Path | None:
+    def _cookie_candidates(self) -> list[Path]:
         env_path = os.environ.get("OMARCHY_TRANSCRIPT_COOKIES")
         candidates: list[Path] = []
         if env_path:
@@ -461,14 +463,161 @@ class Storage:
         xdg_config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
         candidates.append(Path(xdg_config) / "omarchy" / "transcript" / "cookies.txt")
         candidates.append(self.data_dir / "cookies.txt")
-        for candidate in candidates:
+        return candidates
+
+    @staticmethod
+    def _read_cookie_candidate(candidate: Path) -> bytes | None:
+        raw_path = str(candidate)
+        if "\x00" in raw_path:
+            raise BackendError("Unsafe cookie file path: invalid path")
+
+        flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        symlink_errnos = {
+            err
+            for err in (
+                errno.ELOOP,
+                getattr(errno, "EMLINK", None),
+                getattr(errno, "EFTYPE", None),
+            )
+            if err is not None
+        }
+
+        try:
+            fd = os.open(raw_path, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return None
+            if exc.errno in symlink_errnos:
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: symbolic links are not allowed. "
+                    "Replace the symlink with a regular file and run chmod 600."
+                ) from exc
+            if exc.errno == errno.EISDIR:
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: path is a directory, not a regular file. "
+                    "Replace it with a regular file and run chmod 600."
+                ) from exc
+            if exc.errno == errno.ENXIO:
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: not a regular file. "
+                    "Replace it with a regular file and run chmod 600."
+                ) from exc
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise BackendError(
+                    f"Cannot read cookie file {candidate}: permission denied. "
+                    "Ensure it is owned by your user and run chmod 600."
+                ) from exc
+            raise BackendError(
+                f"Failed to open cookie file {candidate}: {exc.strerror or type(exc).__name__}"
+            ) from exc
+
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: path is a directory, not a regular file. "
+                    "Replace it with a regular file and run chmod 600."
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: not a regular file. "
+                    "Replace it with a regular file and run chmod 600."
+                )
+            if st.st_uid != os.geteuid():
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: owned by another user. "
+                    "Change ownership to your account and run chmod 600."
+                )
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                raise BackendError(
+                    f"Unsafe cookie file {candidate}: permissions {mode:04o} allow group/other access. "
+                    f"Fix with: chmod 600 {candidate}"
+                )
+            if st.st_size > MAX_COOKIES_BYTES:
+                raise BackendError(
+                    f"Cookie file {candidate} is too large (maximum {MAX_COOKIES_BYTES} bytes)."
+                )
+
+            chunks: list[bytes] = []
+            total = 0
+            limit = MAX_COOKIES_BYTES + 1
             try:
-                st = candidate.stat()
-                if stat.S_ISREG(st.st_mode):
-                    return candidate
-            except OSError:
-                continue
+                while total < limit:
+                    chunk = os.read(fd, min(65536, limit - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+            except OSError as exc:
+                raise BackendError(
+                    f"Failed to read cookie file {candidate}: {exc.strerror or type(exc).__name__}"
+                ) from exc
+
+            if total > MAX_COOKIES_BYTES:
+                raise BackendError(
+                    f"Cookie file {candidate} is too large (maximum {MAX_COOKIES_BYTES} bytes)."
+                )
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    def _load_validated_cookies(self) -> bytes | None:
+        for candidate in self._cookie_candidates():
+            data = self._read_cookie_candidate(candidate)
+            if data is not None:
+                return data
         return None
+
+    @contextlib.contextmanager
+    def prepared_cookies_file(self) -> Iterator[Path | None]:
+        """Validate and copy cookies.txt into a private 0600 temp file if present.
+
+        Yields None when no cookie candidate exists. Raises BackendError when an
+        existing candidate is unsafe. Always deletes the temporary copy on exit.
+        """
+        data = self._load_validated_cookies()
+        if data is None:
+            yield None
+            return
+
+        tmp_dir: Path | None = None
+        try:
+            try:
+                _ensure_private_dir(self.runtime_dir)
+                tmp_dir = Path(tempfile.mkdtemp(prefix=".cookies-", dir=str(self.runtime_dir)))
+                os.chmod(tmp_dir, 0o700)
+                tmp_cookie = tmp_dir / "cookies.txt"
+                out_fd = os.open(
+                    str(tmp_cookie),
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_NOFOLLOW
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                try:
+                    os.fchmod(out_fd, 0o600)
+                    with os.fdopen(out_fd, "wb") as handle:
+                        out_fd = -1
+                        handle.write(data)
+                        handle.flush()
+                finally:
+                    if out_fd >= 0:
+                        os.close(out_fd)
+            except OSError as exc:
+                raise BackendError("Failed to prepare temporary cookie file") from exc
+
+            yield tmp_cookie
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _load_index(self) -> list[dict[str, Any]]:
         if not self.index_path.is_file():
@@ -1224,7 +1373,7 @@ class YtDlpClient:
         self.timeout = timeout
         self.http_timeout = http_timeout
 
-    def _base_cmd(self) -> list[str]:
+    def _base_cmd(self, cookies_path: Path | None = None) -> list[str]:
         cmd = [
             "yt-dlp",
             "--ignore-config",
@@ -1234,25 +1383,30 @@ class YtDlpClient:
             "--quiet",
             "--no-cookies-from-browser",
         ]
-        cookies = self.storage.find_cookies_file()
-        if cookies is not None:
-            cmd.extend(["--cookies", str(cookies)])
+        if cookies_path is not None:
+            cmd.extend(["--cookies", str(cookies_path)])
         return cmd
+
+    @contextlib.contextmanager
+    def _prepared_base_cmd(self) -> Iterator[list[str]]:
+        with self.storage.prepared_cookies_file() as cookies_path:
+            yield self._base_cmd(cookies_path)
 
     def fetch_info(self, video_id: str) -> dict[str, Any]:
         url = canonical_youtube_url(video_id)
-        cmd = [*self._base_cmd(), "--dump-single-json", "--", url]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise BackendError("yt-dlp is not installed") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise BackendError("yt-dlp timed out") from exc
+        with self._prepared_base_cmd() as base_cmd:
+            cmd = [*base_cmd, "--dump-single-json", "--", url]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=self.timeout,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise BackendError("yt-dlp is not installed") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise BackendError("yt-dlp timed out") from exc
 
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -1300,10 +1454,13 @@ class YtDlpClient:
         url = canonical_youtube_url(video_id)
         raw_key = track["raw_key"]
         kind = track["kind"]
-        with tempfile.TemporaryDirectory(prefix="omarchy-sub-") as tmpdir:
+        with (
+            tempfile.TemporaryDirectory(prefix="omarchy-sub-") as tmpdir,
+            self._prepared_base_cmd() as base_cmd,
+        ):
             os.chmod(tmpdir, 0o700)
             out_template = os.path.join(tmpdir, "sub")
-            cmd = [*self._base_cmd()]
+            cmd = [*base_cmd]
             if kind == "manual":
                 cmd.append("--write-subs")
             else:
