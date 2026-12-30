@@ -387,10 +387,11 @@ Item {
   }
 
   function clearHistory(expectedGeneration, cutoffMs) {
+    // Panel requests wait for a running fetch so its result cannot be cleared unseen.
     if (
       expectedGeneration !== undefined &&
       expectedGeneration !== null &&
-      (root.stateStale || Number(expectedGeneration) !== root.resultGeneration)
+      (root.busy || root.stateStale || Number(expectedGeneration) !== root.resultGeneration)
     ) {
       return false
     }

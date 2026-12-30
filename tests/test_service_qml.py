@@ -4205,6 +4205,158 @@ ShellRoot {
         self.assertEqual(res["latestTitle"], "Video B")
         self.assertEqual(res["latestId"], id_b)
 
+    def test_clear_history_is_unavailable_while_fetch_is_running(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript " + vid}]}]
+}))
+sys.exit(0)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property string idA: ""
+  property bool enabledIdle: false
+  property bool enabledBusy: true
+  property string modeBusy: ""
+  property bool sentBusy: true
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  function findClearButton(item) {
+    if (!item) return null
+    if (item.tooltipText === "history.clear") return item
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findClearButton(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  function findConfirmDialog(item) {
+    if (!item) return null
+    if (item.cancelText !== undefined && item.confirmText !== undefined && item.opened !== undefined) {
+      return item
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findConfirmDialog(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 1 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        idA = svc.historyItems[0].id
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        var clearBtn = findClearButton(panel)
+        enabledIdle = clearBtn.enabled
+        // An already open confirmation must close when the fetch starts.
+        clearBtn.clicked()
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+        enabledBusy = clearBtn.enabled
+        clearBtn.clicked()
+        modeBusy = panel.confirmMode
+        findConfirmDialog(panel).confirmed()
+        sentBusy = svc.clearHistory(svc.resultGeneration)
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          idA: idA,
+          enabledIdle: enabledIdle, enabledBusy: enabledBusy, modeBusy: modeBusy, sentBusy: sentBusy,
+          enabledAfter: findClearButton(panel).enabled,
+          historyTitles: svc.historyItems.map(function(x) { return x.title }),
+          historyIds: svc.historyItems.map(function(x) { return x.id }),
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          latestId: svc.latestId
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=self._install_panel_ui_stubs,
+        )
+        self.assertTrue(res["enabledIdle"])
+        self.assertFalse(res["enabledBusy"])
+        self.assertEqual(res["modeBusy"], "")
+        self.assertFalse(res["sentBusy"])
+        self.assertTrue(res["enabledAfter"])
+        self.assertEqual(res["historyTitles"], ["Video B", "Video A"])
+        self.assertEqual(res["latestTitle"], "Video B")
+
     def test_latest_refusal_without_id_external_replacement_recovery_and_same_title_manual_copy(self) -> None:
         fake_ytdlp = """
 import json, sys

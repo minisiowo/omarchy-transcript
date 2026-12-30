@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1306,7 +1306,12 @@ class Storage:
         with self._history_lock():
             self._save_latest_unlocked(record)
 
-    def save_result(self, record: dict[str, Any], limit: int) -> str:
+    def save_result(
+        self,
+        record: dict[str, Any],
+        limit: int,
+        id_factory: Callable[[], str] | None = None,
+    ) -> str:
         """Save latest result to private runtime file, and to history if limit > 0."""
         # Validate candidate record size before touching any files or locks.
         entry_payload = self._serialize_entry(record, label="Transcript entry")
@@ -1320,6 +1325,14 @@ class Storage:
             summary = {}
 
         with self._history_lock():
+            if id_factory is not None:
+                # Stamp the id while holding the lock. A save that waited for the
+                # lock must not look older than a clear confirmed during the wait.
+                record["id"] = id_factory()
+                entry_payload = self._serialize_entry(record, label="Transcript entry")
+                if limit > 0:
+                    entry_id = validate_entry_id(record["id"])
+                    summary = self._build_summary(record, entry_id)
             if limit <= 0:
                 try:
                     self._save_latest_unlocked(record)
@@ -1734,12 +1747,17 @@ class Storage:
             except OSError as exc:
                 raise BackendError("Failed to access latest transcript") from exc
             if st is not None and stat.S_ISREG(st.st_mode):
-                raw_latest = _read_bounded_file_bytes(
-                    self.latest_path,
-                    MAX_STORED_ENTRY_BYTES,
-                    "Latest transcript",
-                    allow_missing=True,
-                )
+                try:
+                    raw_latest = _read_bounded_file_bytes(
+                        self.latest_path,
+                        MAX_STORED_ENTRY_BYTES,
+                        "Latest transcript",
+                        allow_missing=True,
+                    )
+                except StoredFileTooLargeError:
+                    # Current writes are size-checked, so this is a pre-1.0.1 file.
+                    self._unlink_file(self.latest_path, "latest transcript")
+                    raw_latest = None
                 if raw_latest is not None:
                     try:
                         latest_data = json.loads(raw_latest.decode("utf-8"))
@@ -2942,9 +2960,8 @@ def _perform_fetch_and_store(
         segments=segments,
     )
 
-    record_id = _generate_entry_id(video_id)
     record = {
-        "id": record_id,
+        "id": _generate_entry_id(video_id),
         "video_id": video_id,
         "url": source_url,
         "title": title,
@@ -2956,7 +2973,9 @@ def _perform_fetch_and_store(
         "segments": segments,
         "markdown": markdown,
     }
-    saved_id = storage.save_result(record, limit=limit)
+    saved_id = storage.save_result(
+        record, limit=limit, id_factory=lambda: _generate_entry_id(video_id)
+    )
 
     copied = False
     if initial_clipboard is not None:
@@ -2972,7 +2991,7 @@ def _perform_fetch_and_store(
         "ok": True,
         "copied": copied,
         "id": saved_id,
-        "recordId": record_id,
+        "recordId": record["id"],
         "title": title,
         "channel": channel,
         "language": language,

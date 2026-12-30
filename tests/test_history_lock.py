@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -980,6 +981,76 @@ class TestStorageConsistencyAndRecovery(unittest.TestCase):
             with self.assertRaises(transcript.BackendError) as ctx:
                 op()
             self.assertIn("not a directory", str(ctx.exception).lower())
+
+
+class TestClearDuringSave(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="omarchy-clear-save-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.storage = transcript.Storage(
+            data_dir=self.root / "data", runtime_dir=self.root / "runtime", config_dir=self.root / "config"
+        )
+
+    def test_clear_confirmed_while_save_waits_for_lock_keeps_new_record(self) -> None:
+        class Client:
+            def fetch_info(self, video_id):
+                return {
+                    "id": video_id, "title": "Video B", "language": "en",
+                    "subtitles": {"en": [{"ext": "json3", "url": "https://www.youtube.com/x"}]},
+                }
+
+            def download_subtitle(self, video_id, track):
+                return b'{"events":[{"tStartMs":0,"segs":[{"utf8":"Hello"}]}]}', "json3"
+
+        waiting = threading.Event()
+        original_lock = self.storage._history_lock
+
+        def signalling_lock(*args, **kwargs):
+            waiting.set()
+            return original_lock(*args, **kwargs)
+
+        for limit in (0, 5):
+            with self.subTest(limit=limit):
+                self.storage.save_result(_make_record("1700000000000_dQw4w9WgXcQ_aaaaaa"), limit=limit)
+                waiting.clear()
+                result: dict = {}
+
+                def fetch() -> None:
+                    result.update(transcript.handle_request(
+                        {"action": "fetch", "url": CANONICAL_URL, "languages": ["en"], "limit": limit},
+                        clipboard=mock.Mock(read_text=mock.Mock(side_effect=["a", "b"])),
+                        storage=self.storage,
+                        client=Client(),
+                    ))
+
+                with original_lock(shared=True):
+                    with mock.patch.object(self.storage, "_history_lock", signalling_lock):
+                        worker = threading.Thread(target=fetch)
+                        worker.start()
+                        self.assertTrue(waiting.wait(5))
+                        time.sleep(0.05)
+                        cutoff = time.time_ns() // 1_000_000
+                        time.sleep(0.05)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(result["copied"])
+
+                self.storage.clear_history(cutoff_ms=cutoff)
+                latest = json.loads(self.storage.latest_path.read_text(encoding="utf-8"))
+                self.assertEqual(latest["id"], result["recordId"])
+                if limit:
+                    ids = [item["id"] for item in self.storage.list_history(limit)]
+                    self.assertEqual(ids, [result["recordId"]])
+                    entry = self.storage.load_entry(result["recordId"])
+                    self.assertEqual(entry["id"], result["recordId"])
+
+    def test_cutoff_clear_removes_oversized_latest_from_older_version(self) -> None:
+        self.storage.save_result(_make_record("1700000000000_dQw4w9WgXcQ_aaaaaa"), limit=5)
+        with mock.patch.object(transcript, "MAX_STORED_ENTRY_BYTES", 64):
+            self.storage.clear_history(cutoff_ms=1700000000001)
+        self.assertFalse(self.storage.latest_path.exists())
+        self.assertEqual(self.storage.list_history(5), [])
+        self.assertEqual(list(self.storage.entries_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

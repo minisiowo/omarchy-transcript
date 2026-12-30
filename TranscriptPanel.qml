@@ -926,10 +926,10 @@ KeyboardPanel {
                 foreground: root.panelForeground
                 hoverColor: root.panelUrgent
                 fontFamily: root.panelFont
-                focusable: root.service !== null && !root.service.stateStale
-                enabled: root.service !== null && !root.service.stateStale
+                focusable: enabled
+                enabled: root.service !== null && !root.service.stateStale && !root.service.busy
                 onClicked: {
-                  if (!root.service || root.service.stateStale) return
+                  if (!root.service || root.service.stateStale || root.service.busy) return
                   root.confirmMode = "clear"
                   root.confirmItemId = ""
                   root.confirmPath = ""
