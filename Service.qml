@@ -31,7 +31,7 @@ Item {
   property int historyLimit: Logic.DEFAULT_LIMIT
 
   // Primary job state (quick / fetch).
-  readonly property bool busy: jobProcess.running
+  readonly property bool busy: jobProcess.running || root._jobInFlight
   property string statusKind: "idle" // idle | busy | success | manualCopy | error | canceled
   property string activeAction: ""
   property string activeUrl: ""
@@ -40,6 +40,7 @@ Item {
   property string statusNotice: ""
   property bool latestAvailable: false
   property string latestTitle: ""
+  property bool stateStale: false
 
   // Auxiliary UI state (history / tracks / export / shortcut).
   property bool historyLoading: false
@@ -58,6 +59,7 @@ Item {
   property string shortcutFeedback: ""
   property string shortcutFeedbackKind: "" // "" | "success" | "warning" | "error"
 
+  property bool _jobInFlight: false
   property bool _jobCanceled: false
   property bool _jobTimedOut: false
   property bool _pendingManualCopy: false
@@ -195,6 +197,7 @@ Item {
 
   function _startJob(req, action, url, track) {
     successResetTimer.stop()
+    root._jobInFlight = true
     root._jobCanceled = false
     root._jobTimedOut = false
     root._pendingManualCopy = false
@@ -229,6 +232,7 @@ Item {
     jobTimeoutTimer.stop()
     root.activeAction = ""
     root.activeTrack = ""
+    root.stateStale = true
 
     if (root._jobCanceled) {
       root._jobCanceled = false
@@ -238,54 +242,48 @@ Item {
       root.lastError = ""
       root._notify(strings.t("notify.canceled.title"), strings.t("notify.canceled.body"), false)
       successResetTimer.restart()
-      root.refreshHistory()
-      return
-    }
-
-    if (root._jobTimedOut) {
+    } else if (root._jobTimedOut) {
       root._jobTimedOut = false
       root._pendingManualCopy = false
       root._pendingManualCopyTitle = ""
       root.statusKind = "error"
       root.lastError = strings.t("error.timeout")
       root._notify(strings.t("notify.error.title"), root.lastError, true)
-      root.refreshHistory()
-      return
-    }
+    } else {
+      var res = Logic.parseJsonResponse(jobProcess.stdoutText)
+      if (res.ok === true) {
+        var plan = Logic.planJobCompletion(res)
+        root.statusKind = plan.statusKind
+        root.lastError = ""
+        root._pendingManualCopy = plan.pendingManualCopy
+        root._pendingManualCopyTitle = plan.pendingManualCopyTitle
 
-    var res = Logic.parseJsonResponse(jobProcess.stdoutText)
-    if (res.ok === true) {
-      var plan = Logic.planJobCompletion(res)
-      root.statusKind = plan.statusKind
-      root.lastError = ""
-      root._pendingManualCopy = plan.pendingManualCopy
-      root._pendingManualCopyTitle = plan.pendingManualCopyTitle
-
-      if (plan.notifyKind === "copied") {
-        root._notify(
-          strings.t("notify.copied.title"),
-          plan.notifyTitle !== "" ? plan.notifyTitle : strings.t("notify.copied.body"),
-          false
-        )
+        if (plan.notifyKind === "copied") {
+          root._notify(
+            strings.t("notify.copied.title"),
+            plan.notifyTitle !== "" ? plan.notifyTitle : strings.t("notify.copied.body"),
+            false
+          )
+        }
+        if (plan.startSuccessTimer) {
+          successResetTimer.restart()
+        }
+      } else {
+        var errMsg = Logic.safePlainText(res.error, 240)
+        if (errMsg === "" || errMsg === "Empty response from backend") {
+          var stderrFallback = Logic.safePlainText(jobProcess.stderrText, 240)
+          errMsg = stderrFallback !== "" ? stderrFallback : strings.t("error.backendMissing")
+        }
+        root._pendingManualCopy = false
+        root._pendingManualCopyTitle = ""
+        root.statusKind = "error"
+        root.lastError = errMsg
+        root._notify(strings.t("notify.error.title"), errMsg, true)
       }
-      if (plan.startSuccessTimer) {
-        successResetTimer.restart()
-      }
-      root.refreshHistory()
-      return
     }
 
-    var errMsg = Logic.safePlainText(res.error, 240)
-    if (errMsg === "" || errMsg === "Empty response from backend") {
-      var stderrFallback = Logic.safePlainText(jobProcess.stderrText, 240)
-      errMsg = stderrFallback !== "" ? stderrFallback : strings.t("error.backendMissing")
-    }
-    root._pendingManualCopy = false
-    root._pendingManualCopyTitle = ""
-    root.statusKind = "error"
-    root.lastError = errMsg
-    root._notify(strings.t("notify.error.title"), errMsg, true)
     root.refreshHistory()
+    root._jobInFlight = false
   }
 
   // ---- Auxiliary backend actions (tracks, history, paste, copy, delete, clear, export)
@@ -335,6 +333,7 @@ Item {
     var id = Logic.safePlainText(itemId, 128)
     if (id === "") return
     root._historyRevision += 1
+    root.stateStale = true
     var req = root._baseRequest("delete")
     req.id = id
     root._enqueueAux(req, 10000)
@@ -342,6 +341,7 @@ Item {
 
   function clearHistory() {
     root._historyRevision += 1
+    root.stateStale = true
     root._enqueueAux(root._baseRequest("clear"), 10000)
   }
 
@@ -402,6 +402,20 @@ Item {
     return false
   }
 
+  function _clearStaleAfterFailedRefresh() {
+    var hadLatest = root.latestAvailable || root.latestTitle !== "" || root.statusKind === "manualCopy"
+    root.stateStale = false
+    root.latestAvailable = false
+    root.latestTitle = ""
+    root.historyItems = []
+    if (root.statusKind === "manualCopy") {
+      root.statusKind = "idle"
+    }
+    if (hadLatest) {
+      root.latestCleared()
+    }
+  }
+
   function _enqueueAux(req, timeoutMs, historyRevision) {
     var queue = root._auxQueue.slice()
     queue.push({
@@ -434,6 +448,12 @@ Item {
       !root._hasCurrentHistoryQueued()
     ) {
       root.historyLoading = false
+    }
+    if (
+      root.stateStale &&
+      !Logic.hasPendingStateSync(next, root._auxQueue, root._historyRevision)
+    ) {
+      root._clearStaleAfterFailedRefresh()
     }
     if (!next) return
     root._auxCurrent = next
@@ -478,6 +498,12 @@ Item {
         if (current && current.historyRevision === root._historyRevision) {
           root._pendingManualCopy = false
           root._pendingManualCopyTitle = ""
+          if (
+            root.stateStale &&
+            !Logic.hasPendingStateSync(null, root._auxQueue, root._historyRevision)
+          ) {
+            root._clearStaleAfterFailedRefresh()
+          }
           if (!root.busy) {
             root.lastError = strings.t("error.timeout")
             root.statusKind = "error"
@@ -502,6 +528,7 @@ Item {
     var res = Logic.parseJsonResponse(auxProcess.stdoutText)
 
     if (action === "history") {
+      var isCurrent = !!(current && current.historyRevision === root._historyRevision)
       var reconciled = Logic.reconcileHistoryResponse(
         {
           historyRevision: root._historyRevision,
@@ -520,6 +547,7 @@ Item {
         root._pendingManualCopyTitle = ""
       }
       if (reconciled.apply) {
+        root.stateStale = false
         root.historyItems = reconciled.items
         root.latestAvailable = reconciled.latestAvailable
         root.latestTitle = reconciled.latestTitle
@@ -530,6 +558,16 @@ Item {
         if (reconciled.notifyManualCopy) {
           root.lastError = ""
           root._notify(strings.t("notify.manualCopy.title"), strings.t("notify.manualCopy.body"), false)
+        }
+      } else if (
+        isCurrent &&
+        root.stateStale &&
+        !Logic.hasPendingStateSync(null, root._auxQueue, root._historyRevision)
+      ) {
+        root._clearStaleAfterFailedRefresh()
+        if (!root.busy && root.lastError === "") {
+          root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+          root.statusKind = "error"
         }
       }
     } else if (action === "tracks") {
@@ -661,9 +699,13 @@ Item {
     interval: 90000
     repeat: false
     onTriggered: {
-      if (!jobProcess.running) return
+      if (!jobProcess.running && !root._jobInFlight) return
       root._jobTimedOut = true
       jobProcess.running = false
+      if (!jobProcess.processExited) {
+        jobProcess.processExited = true
+        root._maybeFinishJob()
+      }
     }
   }
 
@@ -778,11 +820,12 @@ Item {
 
     function status(): string {
       return JSON.stringify({
-        statusKind: root.statusKind,
+        statusKind: (root.statusKind === "manualCopy" && root.stateStale) ? "idle" : root.statusKind,
         busy: root.busy,
         activeAction: root.activeAction,
         activeUrl: root.activeUrl,
-        latestAvailable: root.latestAvailable,
+        latestAvailable: root.stateStale ? false : root.latestAvailable,
+        stateStale: root.stateStale,
         historyCount: root.historyItems.length,
         languages: root.languages,
         translations: root.translations,

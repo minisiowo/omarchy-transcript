@@ -34,6 +34,7 @@ function loadLogic() {
     "scriptPathFromUrl",
     "isHistoryMutationAction",
     "shouldSkipQueuedHistory",
+    "hasPendingStateSync",
     "planJobCompletion",
     "reconcileHistoryResponse"
   ]
@@ -168,6 +169,22 @@ test("shouldSkipQueuedHistory skips only stale history revisions regardless of h
 
   const current = { req: { action: "history" }, historyRevision: 3 }
   assert.equal(Logic.shouldSkipQueuedHistory(current, 3), false)
+})
+
+test("hasPendingStateSync detects in-flight or queued mutations and current-revision refreshes", () => {
+  const tracks = { req: { action: "tracks" }, historyRevision: 0 }
+  const del = { req: { action: "delete" }, historyRevision: 0 }
+  const clear = { req: { action: "clear" }, historyRevision: 0 }
+  const staleHist = { req: { action: "history" }, historyRevision: 2 }
+  const currentHist = { req: { action: "history" }, historyRevision: 3 }
+
+  assert.equal(Logic.hasPendingStateSync(null, [], 3), false)
+  assert.equal(Logic.hasPendingStateSync(tracks, [staleHist], 3), false)
+  assert.equal(Logic.hasPendingStateSync(tracks, [staleHist, currentHist], 3), true)
+  assert.equal(Logic.hasPendingStateSync(tracks, [del], 3), true)
+  assert.equal(Logic.hasPendingStateSync(clear, [], 3), true)
+  assert.equal(Logic.hasPendingStateSync(currentHist, [], 3), true)
+  assert.equal(Logic.hasPendingStateSync(staleHist, [], 3), false)
 })
 
 test("planJobCompletion separates auto-copy from deferred manual-copy without conditional branches", () => {

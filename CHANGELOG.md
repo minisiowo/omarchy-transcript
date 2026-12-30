@@ -12,11 +12,12 @@ Security fixes from the Omarchy Marketplace review.
 - Intermediate HTTP redirect responses (`301`/`302`/`303`/`307`/`308`) during subtitle downloads are closed without draining their bodies so redirects cannot bypass the 10 MiB subtitle limit.
 - Fallback `yt-dlp` subtitle downloads enforce a hard per-file size limit (`RLIMIT_FSIZE`, 10 MiB + 1 byte), restrict `--sub-langs` to a single escaped language key (rejecting `all`), and apply a best-effort aggregate byte and file-count limit on the temporary workdir via incremental polling and a final check on exit (transient files deleted between polls cannot be prevented without OS-level quotas or cgroups).
 - Cookie files must be regular files (no symlinks) owned by you with no group or other access (`chmod 600`). `yt-dlp` receives a private temporary copy.
-- History updates from concurrent fetch, delete and clear operations are serialized with a file lock. Index read errors fail safely without overwriting history, corrupt or previously oversized indexes are backed up before recovery, duplicate index IDs are deduplicated before eviction, and delete/clear/eviction update `index.json` before removing entry files.
+- History updates from concurrent fetch, delete and clear operations are serialized with a file lock. Index read errors fail safely without overwriting history, corrupt or previously oversized indexes are backed up before recovery, duplicate index IDs are deduplicated before eviction, symlinked `entries` directories are rejected consistently, and delete/clear/eviction update `index.json` before removing entry files (including running eviction cleanup even if updating `latest.json` fails).
 - Bounded subprocesses run in their own process group with `SIGTERM`/`SIGHUP` deferred across process creation (without leaving signals blocked in the child). On timeout, limit violation, non-zero exit, or cancellation, the backend sends `SIGKILL` to the child's process group before reaping the leader (avoiding PID-reuse races) and removes temporary files; descendants that intentionally detach into a new process group or session cannot be reached by process-group signals.
 
 ### Fixed
 
+- The panel hides stale latest-result actions and disables affected history-row actions while a post-job, delete, or clear refresh is pending.
 - The panel refreshes history and the latest result after a failed, timed-out or overlapping delete or clear.
 - History clear and delete surface directory/entry inspection errors instead of returning success while leaving entry files on disk.
 

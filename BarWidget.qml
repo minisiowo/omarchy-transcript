@@ -25,7 +25,9 @@ BarWidget {
 
   readonly property string effectiveStatus: root.previewStatus !== ""
     ? root.previewStatus
-    : (root.service ? root.service.statusKind : "idle")
+    : (root.service
+      ? ((root.service.statusKind === "manualCopy" && root.service.stateStale) ? "idle" : root.service.statusKind)
+      : "idle")
   readonly property string effectiveError: root.previewError !== ""
     ? root.previewError
     : (root.service ? root.service.lastError : "")

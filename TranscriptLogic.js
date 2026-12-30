@@ -204,6 +204,22 @@ function shouldSkipQueuedHistory(entry, currentRevision) {
   return entry.historyRevision !== currentRevision
 }
 
+function hasPendingStateSync(auxCurrent, auxQueue, currentRevision) {
+  function isPendingEntry(entry) {
+    if (!entry || !entry.req) return false
+    var action = String(entry.req.action || "")
+    if (isHistoryMutationAction(action)) return true
+    if (action === "history" && !shouldSkipQueuedHistory(entry, currentRevision)) return true
+    return false
+  }
+  if (isPendingEntry(auxCurrent)) return true
+  if (!Array.isArray(auxQueue)) return false
+  for (var i = 0; i < auxQueue.length; i++) {
+    if (isPendingEntry(auxQueue[i])) return true
+  }
+  return false
+}
+
 function planJobCompletion(res) {
   var safeTitle = res && res.title ? safePlainText(res.title, 180) : ""
   var copied = !(res && res.copied === false)

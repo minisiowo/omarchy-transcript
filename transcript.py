@@ -1243,6 +1243,21 @@ class Storage:
             except OSError:
                 pass
 
+    def _validate_entries_dir(self, *, allow_missing: bool) -> os.stat_result | None:
+        try:
+            st = self.entries_dir.lstat()
+        except FileNotFoundError as exc:
+            if allow_missing:
+                return None
+            raise BackendError("History entries directory not found") from exc
+        except OSError as exc:
+            raise BackendError("Failed to inspect history directory") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise BackendError("History entries directory must not be a symbolic link")
+        if not stat.S_ISDIR(st.st_mode):
+            raise BackendError("History entries path is not a directory")
+        return st
+
     def _save_latest_unlocked(self, record: dict[str, Any]) -> None:
         payload = self._serialize_entry(record, label="Transcript entry")
         _ensure_private_dir(self.runtime_dir)
@@ -1276,9 +1291,14 @@ class Storage:
 
             try:
                 _ensure_private_dir(self.data_dir)
+            except OSError as exc:
+                raise BackendError("Failed to prepare history storage directory") from exc
+            self._validate_entries_dir(allow_missing=True)
+            try:
                 _ensure_private_dir(self.entries_dir)
             except OSError as exc:
                 raise BackendError("Failed to prepare history storage directory") from exc
+            self._validate_entries_dir(allow_missing=False)
 
             # Read existing index first so an unreadable index fails before
             # mutating any files. An already-oversized index from before is
@@ -1367,11 +1387,9 @@ class Storage:
                     raise
                 raise BackendError("Failed to update history index") from exc
 
-            try:
-                self._save_latest_unlocked(record)
-            except OSError as exc:
-                raise BackendError("Failed to save latest transcript") from exc
-
+            # Once index.json is committed, always remove evicted entry files
+            # before updating latest.json so a latest-write error (e.g. ENOSPC
+            # on runtime_dir) cannot leak evicted files beyond the limit.
             kept_ids = {item["id"] for item in index}
             unlinked_ids: set[str] = set()
             for old in evicted:
@@ -1388,6 +1406,11 @@ class Storage:
                         self._entry_path(old_id).unlink(missing_ok=True)
                     except OSError:
                         pass
+
+            try:
+                self._save_latest_unlocked(record)
+            except OSError as exc:
+                raise BackendError("Failed to save latest transcript") from exc
 
             return entry_id
 
@@ -1413,6 +1436,8 @@ class Storage:
 
     def load_entry(self, entry_id: str) -> dict[str, Any]:
         with self._history_lock(shared=True):
+            if entry_id != "latest":
+                self._validate_entries_dir(allow_missing=True)
             path = self._entry_path(entry_id)
             raw_bytes = _read_bounded_file_bytes(
                 path,
@@ -1487,6 +1512,7 @@ class Storage:
                 self._unlink_file(self.latest_path, "latest transcript")
                 return True
 
+            self._validate_entries_dir(allow_missing=True)
             index, corrupt_raw = self._load_index_state()
             new_index = [item for item in index if item.get("id") != entry_id]
             entry_path = self._entry_path(entry_id)
@@ -1525,14 +1551,8 @@ class Storage:
     def clear_history(self) -> None:
         with self._history_lock():
             owned_children: list[Path] = []
-            try:
-                dir_st = self.entries_dir.lstat()
-            except FileNotFoundError:
-                dir_st = None
-            except OSError as exc:
-                raise BackendError("Failed to inspect history directory") from exc
-
-            if dir_st is not None and stat.S_ISDIR(dir_st.st_mode):
+            dir_st = self._validate_entries_dir(allow_missing=True)
+            if dir_st is not None:
                 try:
                     children = list(self.entries_dir.iterdir())
                 except OSError as exc:

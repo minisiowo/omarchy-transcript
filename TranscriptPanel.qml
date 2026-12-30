@@ -62,7 +62,7 @@ KeyboardPanel {
     var k = root.service.statusKind
     if (k === "busy") return strings.t("hero.meta.busy")
     if (k === "success") return strings.t("hero.meta.success")
-    if (k === "manualCopy") return strings.t("hero.meta.manualCopy")
+    if (k === "manualCopy") return root.service.stateStale ? strings.t("hero.meta.idle") : strings.t("hero.meta.manualCopy")
     if (k === "canceled") return strings.t("hero.meta.canceled")
     if (k === "error") return strings.t("hero.meta.error")
     return strings.t("hero.meta.idle")
@@ -93,6 +93,7 @@ KeyboardPanel {
   }
 
   function _openExport(itemId, title) {
+    if (!root.service || root.service.stateStale) return
     root.exportTargetId = itemId
     root.exportTargetTitle = Logic.safePlainText(title, 140)
     var homeDir = Quickshell.env("HOME") || ""
@@ -117,7 +118,7 @@ KeyboardPanel {
   }
 
   function _submitExport() {
-    if (!root.service || root.service.exportBusy) return
+    if (!root.service || root.service.exportBusy || root.service.stateStale) return
     root.service.exportEntry(root.exportTargetId, exportPathField.text, false)
   }
 
@@ -185,6 +186,16 @@ KeyboardPanel {
           root.exportOpen = false
         }
         if (root.confirmMode === "overwrite" && root.confirmItemId === "latest") {
+          root.confirmMode = ""
+        }
+      }
+
+      function onStateStaleChanged() {
+        if (!root.service || !root.service.stateStale) return
+        if (root.exportOpen) {
+          root.exportOpen = false
+        }
+        if (root.confirmMode === "overwrite" || root.confirmMode === "clear") {
           root.confirmMode = ""
         }
       }
@@ -404,6 +415,7 @@ KeyboardPanel {
           width: parent.width
           visible: root.service !== null
             && !root.service.busy
+            && !root.service.stateStale
             && root.service.latestAvailable
             && (root.service.statusKind === "manualCopy" || root.service.historyLimit === 0)
           implicitHeight: latestColumn.implicitHeight + root.cardPadding * 2
@@ -478,11 +490,12 @@ KeyboardPanel {
                 iconText: "󰆏"
                 bordered: true
                 selected: root.service && root.service.statusKind === "manualCopy"
-                focusable: true
+                focusable: root.service !== null && !root.service.stateStale
+                enabled: root.service !== null && !root.service.stateStale
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
-                onClicked: if (root.service) root.service.copyEntry("latest")
+                onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry("latest")
               }
 
               Button {
@@ -493,11 +506,12 @@ KeyboardPanel {
                 text: strings.t("banner.exportLatest")
                 iconText: "󰠘"
                 bordered: true
-                focusable: true
+                focusable: root.service !== null && !root.service.stateStale
+                enabled: root.service !== null && !root.service.stateStale
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
-                onClicked: root._openExport("latest", root.service ? root.service.latestTitle : "")
+                onClicked: if (root.service && !root.service.stateStale) root._openExport("latest", root.service.latestTitle)
               }
 
               Button {
@@ -508,11 +522,12 @@ KeyboardPanel {
                 text: strings.t("banner.clearLatest")
                 iconText: "󰆴"
                 bordered: true
-                focusable: true
+                focusable: root.service !== null && !root.service.stateStale
+                enabled: root.service !== null && !root.service.stateStale
                 foreground: root.panelUrgent
                 accent: root.panelUrgent
                 fontFamily: root.panelFont
-                onClicked: if (root.service) root.service.deleteEntry("latest")
+                onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry("latest")
               }
             }
           }
@@ -761,7 +776,7 @@ KeyboardPanel {
                 bordered: true
                 selected: true
                 focusable: true
-                enabled: root.service !== null && !root.service.exportBusy && exportPathField.text.trim() !== ""
+                enabled: root.service !== null && !root.service.exportBusy && !root.service.stateStale && exportPathField.text.trim() !== ""
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
@@ -845,8 +860,10 @@ KeyboardPanel {
                 foreground: root.panelForeground
                 hoverColor: root.panelUrgent
                 fontFamily: root.panelFont
-                focusable: true
+                focusable: root.service !== null && !root.service.stateStale
+                enabled: root.service !== null && !root.service.stateStale
                 onClicked: {
+                  if (!root.service || root.service.stateStale) return
                   root.confirmMode = "clear"
                   confirmDialog.selectedIndex = 0
                   keyCatcher.forceActiveFocus()
@@ -964,8 +981,9 @@ KeyboardPanel {
                   tooltipText: strings.t("history.copy")
                   foreground: root.panelForeground
                   fontFamily: root.panelFont
-                  focusable: true
-                  onClicked: if (root.service) root.service.copyEntry(modelData.id)
+                  focusable: root.service !== null && !root.service.stateStale
+                  enabled: root.service !== null && !root.service.stateStale
+                  onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry(modelData.id)
                 }
 
                 PanelActionButton {
@@ -977,8 +995,9 @@ KeyboardPanel {
                   tooltipText: strings.t("history.export")
                   foreground: root.panelForeground
                   fontFamily: root.panelFont
-                  focusable: true
-                  onClicked: root._openExport(modelData.id, modelData.title)
+                  focusable: root.service !== null && !root.service.stateStale
+                  enabled: root.service !== null && !root.service.stateStale
+                  onClicked: if (root.service && !root.service.stateStale) root._openExport(modelData.id, modelData.title)
                 }
 
                 PanelActionButton {
@@ -991,8 +1010,9 @@ KeyboardPanel {
                   foreground: root.panelForeground
                   hoverColor: root.panelUrgent
                   fontFamily: root.panelFont
-                  focusable: true
-                  onClicked: if (root.service) root.service.deleteEntry(modelData.id)
+                  focusable: root.service !== null && !root.service.stateStale
+                  enabled: root.service !== null && !root.service.stateStale
+                  onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry(modelData.id)
                 }
               }
             }
@@ -1272,7 +1292,7 @@ KeyboardPanel {
         var itemId = root.confirmItemId
         var path = root.confirmPath
         root.confirmMode = ""
-        if (!root.service) return
+        if (!root.service || root.service.stateStale) return
         if (mode === "overwrite") {
           root.service.exportEntry(itemId, path, true)
         } else if (mode === "clear") {

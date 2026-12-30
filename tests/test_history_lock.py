@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -893,6 +894,92 @@ class TestStorageConsistencyAndRecovery(unittest.TestCase):
         self.assertFalse(self.storage._entry_path("perm_1").exists())
         self.assertFalse(self.storage._entry_path("perm_2").exists())
         self.assertFalse(self.storage.latest_path.exists())
+
+    def test_save_result_evicts_old_entries_when_latest_write_fails_repeatedly(self) -> None:
+        self.storage.save_result(_make_record("evict_1"), limit=1)
+        self.assertEqual(
+            sorted(p.name for p in self.storage.entries_dir.glob("*.json")),
+            ["evict_1.json"],
+        )
+
+        with mock.patch.object(
+            self.storage,
+            "_save_latest_unlocked",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            for idx in range(2, 6):
+                rec_id = f"evict_{idx}"
+                with self.assertRaises(transcript.BackendError) as ctx:
+                    self.storage.save_result(_make_record(rec_id), limit=1)
+                self.assertIn("latest transcript", str(ctx.exception).lower())
+                self.assertEqual(
+                    [item["id"] for item in self.storage.list_history(10)],
+                    [rec_id],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in self.storage.entries_dir.glob("*.json")),
+                    [f"{rec_id}.json"],
+                )
+
+    def test_symlinked_entries_dir_rejected_consistently(self) -> None:
+        self.storage.save_result(_make_record("seed_1"), limit=5)
+        orig_index = self.storage.index_path.read_bytes()
+        orig_latest = self.storage.latest_path.read_bytes()
+        shutil.rmtree(self.storage.entries_dir)
+
+        outside_dir = self.root / "outside_entries"
+        outside_dir.mkdir(mode=0o755)
+        os.chmod(outside_dir, 0o755)
+        outside_file = outside_dir / "seed_1.json"
+        outside_file.write_text(json.dumps(_make_record("seed_1")), encoding="utf-8")
+        self.storage.entries_dir.symlink_to(outside_dir)
+
+        with self.assertRaises(transcript.BackendError) as ctx_save:
+            self.storage.save_result(_make_record("new_1"), limit=5)
+        self.assertIn("symbolic link", str(ctx_save.exception).lower())
+        self.assertFalse((outside_dir / "new_1.json").exists())
+        self.assertEqual(stat.S_IMODE(outside_dir.stat().st_mode), 0o755)
+        self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+        self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+
+        with self.assertRaises(transcript.BackendError) as ctx_clear:
+            self.storage.clear_history()
+        self.assertIn("symbolic link", str(ctx_clear.exception).lower())
+        self.assertTrue(outside_file.exists())
+        self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+        self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+
+        with self.assertRaises(transcript.BackendError) as ctx_del:
+            self.storage.delete_entry("seed_1")
+        self.assertIn("symbolic link", str(ctx_del.exception).lower())
+        self.assertTrue(outside_file.exists())
+        self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+        self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+
+        with self.assertRaises(transcript.BackendError) as ctx_load:
+            self.storage.load_entry("seed_1")
+        self.assertIn("symbolic link", str(ctx_load.exception).lower())
+
+        # Dangling symlink and regular file are also rejected consistently.
+        self.storage.entries_dir.unlink()
+        self.storage.entries_dir.symlink_to(self.root / "missing_target")
+        for op in (
+            lambda: self.storage.save_result(_make_record("new_2"), limit=5),
+            lambda: self.storage.clear_history(),
+        ):
+            with self.assertRaises(transcript.BackendError) as ctx:
+                op()
+            self.assertIn("symbolic link", str(ctx.exception).lower())
+
+        self.storage.entries_dir.unlink()
+        self.storage.entries_dir.write_text("not a dir", encoding="utf-8")
+        for op in (
+            lambda: self.storage.save_result(_make_record("new_3"), limit=5),
+            lambda: self.storage.clear_history(),
+        ):
+            with self.assertRaises(transcript.BackendError) as ctx:
+                op()
+            self.assertIn("not a directory", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":

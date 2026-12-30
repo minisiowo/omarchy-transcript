@@ -1809,6 +1809,783 @@ ShellRoot {
             },
         )
 
+    def _install_panel_ui_stubs(self, root: Path) -> None:
+        (root / "Commons" / "qmldir").write_text(
+            "module Commons\n"
+            "Translations 1.0 Translations.qml\n"
+            "singleton Util 1.0 Util.qml\n"
+            "singleton Color 1.0 Color.qml\n"
+            "singleton I18n 1.0 I18n.qml\n",
+            encoding="utf-8",
+        )
+        (root / "Commons" / "Translations.qml").write_text(
+            "import QtQuick\nQtObject {\n"
+            "  property url directory\n"
+            "  function t(k) { return String(k) }\n"
+            "  function tn(k, n) { return String(k) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "Commons" / "Color.qml").write_text(
+            "pragma Singleton\nimport QtQuick\nQtObject {\n"
+            "  property color accent: '#88c0d0'\n"
+            "  property color urgent: '#bf616a'\n"
+            "  property var popups: ({ background: '#2e3440', text: '#eceff4' })\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "Commons" / "I18n.qml").write_text(
+            "pragma Singleton\nimport QtQuick\nQtObject {\n"
+            "  property string formatLocale: 'en_US'\n"
+            "  function formatNumber(n) { return String(n) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        ui_dir = root / "Ui"
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        (ui_dir / "qmldir").write_text(
+            "module Ui\n"
+            "singleton Style 1.0 Style.qml\n"
+            "singleton Border 1.0 Border.qml\n"
+            "KeyboardPanel 1.0 KeyboardPanel.qml\n"
+            "PanelHero 1.0 PanelHero.qml\n"
+            "PanelActionButton 1.0 PanelActionButton.qml\n"
+            "PanelSeparator 1.0 PanelSeparator.qml\n"
+            "BorderSurface 1.0 BorderSurface.qml\n"
+            "Button 1.0 Button.qml\n"
+            "TextField 1.0 TextField.qml\n"
+            "Dropdown 1.0 Dropdown.qml\n"
+            "ToggleSwitch 1.0 ToggleSwitch.qml\n"
+            "ConfirmDialog 1.0 ConfirmDialog.qml\n"
+            "PanelSectionHeader 1.0 PanelSectionHeader.qml\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "Style.qml").write_text(
+            "pragma Singleton\nimport QtQuick\nQtObject {\n"
+            "  property int cornerRadius: 4\n"
+            "  property int normalBorderWidth: 1\n"
+            "  property var font: ({ body: 14, caption: 12, display: 20, family: 'sans', icon: 16 })\n"
+            "  property var spacing: ({ controlGap: 6, controlHeight: 30, labelGap: 4, md: 6, xl: 12, xxl: 16, xxs: 2 })\n"
+            "  function space(n) { return n }\n"
+            "  function duration(ms) { return 0 }\n"
+            "  function controlFill() { return '#2e3440' }\n"
+            "  function hoverFillFor() { return '#3b4252' }\n"
+            "  function normalFillFor() { return '#2e3440' }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "Border.qml").write_text(
+            "pragma Singleton\nimport QtQuick\nQtObject {\n"
+            "  function controlSpec() { return ({}) }\n"
+            "  function flat() { return ({}) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "KeyboardPanel.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property var anchorItem: null\n"
+            "  property var bar: null\n"
+            "  property var owner: null\n"
+            "  property bool open: false\n"
+            "  property var focusTarget: null\n"
+            "  property real contentWidth: 450\n"
+            "  property real contentHeight: 600\n"
+            "  function fittedContentWidth(w) { return w }\n"
+            "  function fittedContentHeight(h, maxH) { return Math.min(h, maxH) }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "PanelHero.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property string title: ''\n"
+            "  property string meta: ''\n"
+            "  property string detail: ''\n"
+            "  property color foreground: 'white'\n"
+            "  property string fontFamily: ''\n"
+            "  property Component iconComponent: null\n"
+            "  property Component trailingControl: null\n"
+            "  implicitHeight: 40\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "PanelActionButton.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property int size: 26\n"
+            "  property string iconText: ''\n"
+            "  property string tooltipText: ''\n"
+            "  property color foreground: 'white'\n"
+            "  property color hoverColor: 'white'\n"
+            "  property string fontFamily: ''\n"
+            "  property bool outlined: false\n"
+            "  property bool bordered: false\n"
+            "  property bool focusable: true\n"
+            "  property bool hasCursor: false\n"
+            "  property int fontSize: 14\n"
+            "  signal hovered(bool isHovered)\n"
+            "  signal clicked()\n"
+            "  implicitWidth: size\n"
+            "  implicitHeight: size\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "PanelSeparator.qml").write_text(
+            "import QtQuick\nItem { property color foreground: 'white'; implicitHeight: 1 }\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "BorderSurface.qml").write_text(
+            "import QtQuick\nRectangle {\n"
+            "  property var borderSpec: null\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "Button.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property string text: ''\n"
+            "  property string iconText: ''\n"
+            "  property bool bordered: false\n"
+            "  property bool selected: false\n"
+            "  property bool focusable: true\n"
+            "  property color foreground: 'white'\n"
+            "  property color accent: 'white'\n"
+            "  property string fontFamily: ''\n"
+            "  signal clicked()\n"
+            "  implicitHeight: 30\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "TextField.qml").write_text(
+            "import QtQuick\nTextInput {\n"
+            "  property string placeholderText: ''\n"
+            "  property color foreground: 'white'\n"
+            "  property color accent: 'white'\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "Dropdown.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property int rowHeight: 30\n"
+            "  property string label: ''\n"
+            "  property string value: ''\n"
+            "  property var options: []\n"
+            "  property color foreground: 'white'\n"
+            "  property color accent: 'white'\n"
+            "  property string fontFamily: ''\n"
+            "  property bool popupOpen: false\n"
+            "  signal changed(string val)\n"
+            "  function close() { popupOpen = false }\n"
+            "  implicitHeight: 30\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "ToggleSwitch.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property bool checked: false\n"
+            "  property color foreground: 'white'\n"
+            "  property color accent: 'white'\n"
+            "  signal toggled()\n"
+            "  implicitWidth: 36\n"
+            "  implicitHeight: 20\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "ConfirmDialog.qml").write_text(
+            "import QtQuick\nItem {\n"
+            "  property bool opened: false\n"
+            "  property string message: ''\n"
+            "  property string cancelText: ''\n"
+            "  property string confirmText: ''\n"
+            "  property color background: 'black'\n"
+            "  property color foreground: 'white'\n"
+            "  property color selectedText: 'red'\n"
+            "  property string fontFamily: ''\n"
+            "  property int selectedIndex: 0\n"
+            "  signal canceled()\n"
+            "  signal confirmed()\n"
+            "  function handleKey(ev) { return false }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (ui_dir / "PanelSectionHeader.qml").write_text(
+            "import QtQuick\nText {\n"
+            "  property color foreground: 'white'\n"
+            "  property string fontFamily: ''\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def test_state_stale_hides_stale_latest_and_disables_actions_in_panel_during_blocked_refresh(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property var beforeStale: null
+  property var duringStale: null
+  property var afterRefresh: null
+  property var duringDeleteStale: null
+  property var afterDelete: null
+
+  Process { id: releaseTracks1; command: ["touch", "__ROOT__/tracks.gate"] }
+  Process { id: removeTracksGate; command: ["rm", "-f", "__ROOT__/tracks.gate"] }
+
+  function findLatestControls(item, out) {
+    if (!item) return
+    if (item.text === "banner.copyLatest") out.copyBtn = item
+    if (item.text === "banner.exportLatest") out.exportBtn = item
+    if (item.text === "banner.clearLatest") out.clearBtn = item
+    if (item.text === "banner.latest.title" || item.text === "banner.manualCopy.title") {
+      // Nearest BorderSurface parent is the Latest Result Banner.
+      var p = item.parent
+      while (p && p.borderSpec === undefined) p = p.parent
+      if (p) out.banner = p
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) findLatestControls(ch[i], out)
+  }
+
+  function snapshot() {
+    var out = { banner: null, copyBtn: null, exportBtn: null, clearBtn: null }
+    findLatestControls(panel, out)
+    return {
+      stateStale: svc.stateStale,
+      busy: svc.busy,
+      latestAvailable: svc.latestAvailable,
+      latestTitle: svc.latestTitle,
+      bannerVisible: out.banner ? out.banner.visible : null,
+      copyEnabled: out.copyBtn ? out.copyBtn.enabled : null,
+      exportEnabled: out.exportBtn ? out.exportBtn.enabled : null,
+      clearEnabled: out.clearBtn ? out.clearBtn.enabled : null,
+      exportOpen: panel.exportOpen
+    }
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        // Open export for A so we also verify stateStale closes it automatically.
+        panel._openExport("latest", svc.latestTitle)
+        beforeStale = snapshot()
+        phase = 2
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        // Intermediate state: Fetch B completed while slow tracks blocks history refresh!
+        // Attempting to open export for latest must be ignored while stale.
+        panel._openExport("latest", "Video A")
+        duringStale = snapshot()
+        phase = 3
+        releaseTracks1.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks1.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        afterRefresh = snapshot()
+        phase = 4
+        removeTracksGate.running = true
+      } else if (phase === 4 && !removeTracksGate.running) {
+        phase = 5
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.deleteEntry("latest")
+        duringDeleteStale = snapshot()
+        releaseTracks1.running = true
+      } else if (
+        phase === 5 &&
+        !releaseTracks1.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        afterDelete = snapshot()
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          beforeStale: beforeStale,
+          duringStale: duringStale,
+          afterRefresh: afterRefresh,
+          duringDeleteStale: duringDeleteStale,
+          afterDelete: afterDelete
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=self._install_panel_ui_stubs,
+        )
+        self.assertFalse(res["beforeStale"]["stateStale"])
+        self.assertTrue(res["beforeStale"]["bannerVisible"])
+        self.assertEqual(res["beforeStale"]["latestTitle"], "Video A")
+        self.assertTrue(res["beforeStale"]["exportOpen"])
+
+        # During intermediate window after Fetch B while slow tracks blocks refresh:
+        # stateStale MUST be true, Latest Result Banner MUST be hidden, actions disabled, export closed.
+        self.assertTrue(res["duringStale"]["stateStale"])
+        self.assertFalse(res["duringStale"]["busy"])
+        self.assertFalse(res["duringStale"]["bannerVisible"])
+        self.assertFalse(res["duringStale"]["copyEnabled"])
+        self.assertFalse(res["duringStale"]["exportEnabled"])
+        self.assertFalse(res["duringStale"]["clearEnabled"])
+        self.assertFalse(res["duringStale"]["exportOpen"])
+
+        # After authoritative refresh completes: stateStale clears and Video B is shown.
+        self.assertFalse(res["afterRefresh"]["stateStale"])
+        self.assertTrue(res["afterRefresh"]["bannerVisible"])
+        self.assertEqual(res["afterRefresh"]["latestTitle"], "Video B")
+        self.assertTrue(res["afterRefresh"]["copyEnabled"])
+        self.assertTrue(res["afterRefresh"]["exportEnabled"])
+        self.assertTrue(res["afterRefresh"]["clearEnabled"])
+
+        # During deleteEntry("latest") in flight: stateStale is true, banner hidden, buttons disabled.
+        self.assertTrue(res["duringDeleteStale"]["stateStale"])
+        self.assertFalse(res["duringDeleteStale"]["bannerVisible"])
+        self.assertFalse(res["duringDeleteStale"]["copyEnabled"])
+        self.assertFalse(res["duringDeleteStale"]["exportEnabled"])
+        self.assertFalse(res["duringDeleteStale"]["clearEnabled"])
+
+        # After delete + refresh completes: stateStale clears and latest is gone.
+        self.assertFalse(res["afterDelete"]["stateStale"])
+        self.assertFalse(res["afterDelete"]["latestAvailable"])
+        self.assertFalse(res["afterDelete"]["bannerVisible"])
+
+        # Also verify error outcome (post-save wl-copy failure) hides stale A while refresh is blocked.
+        fake_wl_copy_fail_b = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "copy.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdin.read()
+if n >= 2:
+    sys.stderr.write("clipboard unavailable\\n")
+    sys.exit(1)
+"""
+        res_err, _root_err = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            fake_wl_copy=fake_wl_copy_fail_b,
+            before_run=self._install_panel_ui_stubs,
+        )
+        self.assertTrue(res_err["duringStale"]["stateStale"])
+        self.assertFalse(res_err["duringStale"]["bannerVisible"])
+        self.assertFalse(res_err["duringStale"]["exportOpen"])
+        self.assertFalse(res_err["afterRefresh"]["stateStale"])
+        self.assertTrue(res_err["afterRefresh"]["bannerVisible"])
+        self.assertEqual(res_err["afterRefresh"]["latestTitle"], "Video B")
+
+    def test_state_stale_disables_history_row_actions_and_never_gets_stuck_on_failure_timeout_or_skip(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Text " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Subcase 1: history refresh fails (ok:false) after Fetch B at limit 0.
+        fail_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 2:
+        sys.stdout.write(json.dumps({"ok": False, "error": "simulated history error"}) + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+"""
+        shell_qml_fail = """
+import QtQuick
+import Quickshell
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+  property var duringStale: null
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (
+        phase === 2 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 3
+        console.log("TEST_RESULT=" + JSON.stringify({
+          stateStale: svc.stateStale,
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          lastError: svc.lastError
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_fail, _root = self._run_qml_scenario(
+            shell_qml_fail,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=lambda r: self._install_python_shim(r, fail_hook),
+        )
+        self.assertFalse(res_fail["stateStale"])
+        self.assertFalse(res_fail["latestAvailable"])
+        self.assertEqual(res_fail["latestTitle"], "")
+        self.assertEqual(res_fail["statusKind"], "error")
+        self.assertIn("simulated history error", res_fail["lastError"])
+
+        # Subcase 2: history refresh times out after Fetch B at limit 0.
+        timeout_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 2:
+        time.sleep(5)
+"""
+        shell_qml_timeout = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+  property var duringStale: null
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        duringStale = { stateStale: svc.stateStale }
+        // Shorten the queued history refresh timeout so auxTimeoutTimer triggers quickly.
+        var q = svc._auxQueue.slice()
+        for (var i = 0; i < q.length; i++) {
+          if (q[i].req && q[i].req.action === "history") q[i].timeoutMs = 150
+        }
+        svc._auxQueue = q
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          duringStale: duringStale,
+          stateStale: svc.stateStale,
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          statusKind: svc.statusKind,
+          lastError: svc.lastError
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_to, _root = self._run_qml_scenario(
+            shell_qml_timeout,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=lambda r: self._install_python_shim(r, timeout_hook),
+        )
+        self.assertTrue(res_to["duringStale"]["stateStale"])
+        self.assertFalse(res_to["stateStale"])
+        self.assertFalse(res_to["latestAvailable"])
+        self.assertEqual(res_to["latestTitle"], "")
+        self.assertEqual(res_to["statusKind"], "error")
+        self.assertEqual(res_to["lastError"], "error.timeout")
+
+        # Subcase 3: historyLimit > 0 row actions disabled while stale + skipped older refresh
+        # keeps stateStale true until newer refresh finishes, then clears cleanly.
+        shell_qml_rows_and_skip = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 1
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property var duringStaleRows: null
+  property var duringClearStaleRows: null
+  property var afterRefreshRows: null
+  property var afterClearRows: null
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+  Process { id: resetTracks; command: ["rm", "-f", "__ROOT__/tracks.gate"] }
+
+  function findRowActionStates(item, out) {
+    if (!item) return
+    if (item.tooltipText === "history.copy") out.copy.push(item.enabled)
+    if (item.tooltipText === "history.export") out.exp.push(item.enabled)
+    if (item.tooltipText === "history.delete") out.del.push(item.enabled)
+    if (item.tooltipText === "history.clear") out.clear.push(item.enabled)
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) findRowActionStates(ch[i], out)
+  }
+
+  function snapshotRows() {
+    var out = { copy: [], exp: [], del: [], clear: [] }
+    findRowActionStates(panel, out)
+    out.stateStale = svc.stateStale
+    out.historyTitles = svc.historyItems.map(function(x) { return x.title })
+    return out
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc.historyItems.length === 1 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 2
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        // Enqueue a newer refresh so the first post-job history refresh gets skipped.
+        svc.refreshHistory()
+        duringStaleRows = snapshotRows()
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        afterRefreshRows = snapshotRows()
+        phase = 4
+        resetTracks.running = true
+      } else if (phase === 4 && !resetTracks.running) {
+        phase = 5
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.clearHistory()
+        duringClearStaleRows = snapshotRows()
+        releaseTracks.running = true
+      } else if (
+        phase === 5 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        afterClearRows = snapshotRows()
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          duringStaleRows: duringStaleRows,
+          afterRefreshRows: afterRefreshRows,
+          duringClearStaleRows: duringClearStaleRows,
+          afterClearRows: afterClearRows
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_rows, _root = self._run_qml_scenario(
+            shell_qml_rows_and_skip,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=self._install_panel_ui_stubs,
+        )
+        self.assertTrue(res_rows["duringStaleRows"]["stateStale"])
+        self.assertEqual(res_rows["duringStaleRows"]["copy"], [False])
+        self.assertEqual(res_rows["duringStaleRows"]["exp"], [False])
+        self.assertEqual(res_rows["duringStaleRows"]["del"], [False])
+        self.assertEqual(res_rows["duringStaleRows"]["clear"], [False])
+
+        self.assertFalse(res_rows["afterRefreshRows"]["stateStale"])
+        self.assertEqual(res_rows["afterRefreshRows"]["historyTitles"], ["Video B"])
+        self.assertEqual(res_rows["afterRefreshRows"]["copy"], [True])
+        self.assertEqual(res_rows["afterRefreshRows"]["exp"], [True])
+        self.assertEqual(res_rows["afterRefreshRows"]["del"], [True])
+        self.assertEqual(res_rows["afterRefreshRows"]["clear"], [True])
+
+        self.assertTrue(res_rows["duringClearStaleRows"]["stateStale"])
+        self.assertEqual(res_rows["duringClearStaleRows"]["copy"], [False])
+        self.assertEqual(res_rows["duringClearStaleRows"]["exp"], [False])
+        self.assertEqual(res_rows["duringClearStaleRows"]["del"], [False])
+        self.assertEqual(res_rows["duringClearStaleRows"]["clear"], [False])
+
+        self.assertFalse(res_rows["afterClearRows"]["stateStale"])
+        self.assertEqual(res_rows["afterClearRows"]["historyTitles"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
