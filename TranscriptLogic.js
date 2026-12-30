@@ -199,9 +199,38 @@ function isHistoryMutationAction(action) {
   return action === "delete" || action === "clear"
 }
 
+function isResultContextAction(action) {
+  return action === "export" || action === "copy"
+}
+
 function shouldSkipQueuedHistory(entry, currentRevision) {
   if (!entry || !entry.req || entry.req.action !== "history") return false
   return entry.historyRevision !== currentRevision
+}
+
+function shouldSkipQueuedResultAction(entry, currentResultGeneration) {
+  if (!entry || !entry.req || !isResultContextAction(entry.req.action)) return false
+  return entry.resultGeneration !== currentResultGeneration
+}
+
+function shouldSkipQueuedTracks(entry, currentTracksRevision) {
+  if (!entry || !entry.req || entry.req.action !== "tracks") return false
+  return entry.tracksRevision !== currentTracksRevision
+}
+
+function didResultStateChange(prevState, nextState) {
+  if (!prevState || !nextState) return true
+  if ((prevState.latestAvailable === true) !== (nextState.latestAvailable === true)) return true
+  if (String(prevState.latestTitle || "") !== String(nextState.latestTitle || "")) return true
+  var prevItems = Array.isArray(prevState.historyItems) ? prevState.historyItems : []
+  var nextItems = Array.isArray(nextState.historyItems) ? nextState.historyItems : []
+  if (prevItems.length !== nextItems.length) return true
+  for (var i = 0; i < prevItems.length; i++) {
+    var prevId = prevItems[i] ? String(prevItems[i].id || "") : ""
+    var nextId = nextItems[i] ? String(nextItems[i].id || "") : ""
+    if (prevId !== nextId) return true
+  }
+  return false
 }
 
 function hasPendingStateSync(auxCurrent, auxQueue, currentRevision) {
@@ -292,7 +321,7 @@ function reconcileHistoryResponse(state, current, res) {
 
   var nextTitle = safePlainText(res.latestTitle, 180)
   var titleMatchesPending = pendingTitle === "" || nextTitle === pendingTitle
-  var promoteManualCopy = pendingManualCopy && currentStatus === "idle" && titleMatchesPending
+  var promoteManualCopy = pendingManualCopy && (currentStatus === "idle" || currentStatus === "error") && titleMatchesPending
   var nextStatus = currentStatus
   if (promoteManualCopy) {
     nextStatus = "manualCopy"

@@ -38,11 +38,14 @@ KeyboardPanel {
   property bool exportOpen: false
   property string exportTargetId: ""
   property string exportTargetTitle: ""
+  property string exportSubmittedPath: ""
+  property int exportGeneration: -1
 
   // ConfirmDialog state ("overwrite" | "clear" | "")
   property string confirmMode: ""
   property string confirmItemId: ""
   property string confirmPath: ""
+  property int confirmGeneration: -1
 
   focusTarget: keyCatcher
   contentWidth: root.fittedContentWidth(Style.space(450))
@@ -92,17 +95,37 @@ KeyboardPanel {
     root.service.saveShortcut(shortcutField.text)
   }
 
+  function _resetExportState() {
+    root.exportOpen = false
+    root.exportTargetId = ""
+    root.exportTargetTitle = ""
+    root.exportSubmittedPath = ""
+    root.exportGeneration = -1
+  }
+
+  function _resetConfirmState() {
+    root.confirmMode = ""
+    root.confirmItemId = ""
+    root.confirmPath = ""
+    root.confirmGeneration = -1
+  }
+
   function _openExport(itemId, title) {
     if (!root.service || root.service.stateStale) return
+    root._resetConfirmState()
     root.exportTargetId = itemId
     root.exportTargetTitle = Logic.safePlainText(title, 140)
+    root.exportSubmittedPath = ""
+    root.exportGeneration = root.service.resultGeneration
     var homeDir = Quickshell.env("HOME") || ""
     var fileName = Logic.suggestedExportFilename(title)
     exportPathField.text = (homeDir !== "" ? homeDir + "/Downloads/" : "") + fileName
     root.exportOpen = true
     Qt.callLater(function() {
-      exportPathField.forceActiveFocus()
-      exportPathField.selectAll()
+      if (root.exportOpen) {
+        exportPathField.forceActiveFocus()
+        exportPathField.selectAll()
+      }
     })
   }
 
@@ -119,7 +142,14 @@ KeyboardPanel {
 
   function _submitExport() {
     if (!root.service || root.service.exportBusy || root.service.stateStale) return
-    root.service.exportEntry(root.exportTargetId, exportPathField.text, false)
+    if (!root.exportOpen || root.exportGeneration !== root.service.resultGeneration) {
+      root._resetExportState()
+      return
+    }
+    var targetPath = Logic.safePlainText(exportPathField.text, 1024)
+    if (root.service.exportEntry(root.exportTargetId, targetPath, false, root.exportGeneration)) {
+      root.exportSubmittedPath = targetPath
+    }
   }
 
   onOpenChanged: {
@@ -132,8 +162,8 @@ KeyboardPanel {
         if (root.open) urlField.forceActiveFocus()
       })
     } else {
-      root.confirmMode = ""
-      root.exportOpen = false
+      root._resetConfirmState()
+      root._resetExportState()
       if (trackDropdown.popupOpen) trackDropdown.close()
     }
   }
@@ -164,17 +194,30 @@ KeyboardPanel {
         root.selectedTrackId = ""
       }
 
-      function onExportOverwriteNeeded(itemId, path) {
+      function onExportOverwriteNeeded(itemId, path, generation) {
+        if (!root.open || !root.service || root.service.stateStale) return
+        if (generation !== root.service.resultGeneration) return
+        if (
+          !root.exportOpen ||
+          root.exportTargetId !== itemId ||
+          root.exportGeneration !== generation ||
+          root.exportSubmittedPath !== path
+        ) return
         root.confirmMode = "overwrite"
         root.confirmItemId = itemId
         root.confirmPath = path
+        root.confirmGeneration = generation
         confirmDialog.selectedIndex = 0
         keyCatcher.forceActiveFocus()
       }
 
-      function onExportCompleted(path) {
-        root.exportOpen = false
-        root.confirmMode = ""
+      function onExportCompleted(itemId, path, generation) {
+        if (root.exportOpen && root.exportTargetId === itemId && root.exportGeneration === generation) {
+          root._resetExportState()
+        }
+        if (root.confirmMode === "overwrite" && root.confirmItemId === itemId && root.confirmGeneration === generation) {
+          root._resetConfirmState()
+        }
       }
 
       function onSettingsSaved() {
@@ -183,20 +226,30 @@ KeyboardPanel {
 
       function onLatestCleared() {
         if (root.exportOpen && root.exportTargetId === "latest") {
-          root.exportOpen = false
+          root._resetExportState()
         }
         if (root.confirmMode === "overwrite" && root.confirmItemId === "latest") {
-          root.confirmMode = ""
+          root._resetConfirmState()
         }
       }
 
       function onStateStaleChanged() {
         if (!root.service || !root.service.stateStale) return
         if (root.exportOpen) {
-          root.exportOpen = false
+          root._resetExportState()
         }
-        if (root.confirmMode === "overwrite" || root.confirmMode === "clear") {
-          root.confirmMode = ""
+        if (root.confirmMode !== "") {
+          root._resetConfirmState()
+        }
+      }
+
+      function onResultGenerationChanged() {
+        if (!root.service) return
+        if (root.exportOpen && root.exportGeneration !== root.service.resultGeneration) {
+          root._resetExportState()
+        }
+        if (root.confirmMode !== "" && root.confirmGeneration !== root.service.resultGeneration) {
+          root._resetConfirmState()
         }
       }
 
@@ -223,7 +276,7 @@ KeyboardPanel {
         if (trackDropdown.popupOpen) {
           trackDropdown.close()
         } else if (root.exportOpen) {
-          root.exportOpen = false
+          root._resetExportState()
           urlField.forceActiveFocus()
         } else {
           // Esc closes the panel WITHOUT canceling active work.
@@ -495,7 +548,7 @@ KeyboardPanel {
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
-                onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry("latest")
+                onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry("latest", root.service.resultGeneration)
               }
 
               Button {
@@ -527,7 +580,7 @@ KeyboardPanel {
                 foreground: root.panelUrgent
                 accent: root.panelUrgent
                 fontFamily: root.panelFont
-                onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry("latest")
+                onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry("latest", root.service.resultGeneration)
               }
             }
           }
@@ -794,7 +847,7 @@ KeyboardPanel {
                 foreground: root.panelForeground
                 accent: root.panelAccent
                 fontFamily: root.panelFont
-                onClicked: root.exportOpen = false
+                onClicked: root._resetExportState()
               }
             }
           }
@@ -865,6 +918,9 @@ KeyboardPanel {
                 onClicked: {
                   if (!root.service || root.service.stateStale) return
                   root.confirmMode = "clear"
+                  root.confirmItemId = ""
+                  root.confirmPath = ""
+                  root.confirmGeneration = root.service.resultGeneration
                   confirmDialog.selectedIndex = 0
                   keyCatcher.forceActiveFocus()
                 }
@@ -983,7 +1039,7 @@ KeyboardPanel {
                   fontFamily: root.panelFont
                   focusable: root.service !== null && !root.service.stateStale
                   enabled: root.service !== null && !root.service.stateStale
-                  onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry(modelData.id)
+                  onClicked: if (root.service && !root.service.stateStale) root.service.copyEntry(modelData.id, root.service.resultGeneration)
                 }
 
                 PanelActionButton {
@@ -1012,7 +1068,7 @@ KeyboardPanel {
                   fontFamily: root.panelFont
                   focusable: root.service !== null && !root.service.stateStale
                   enabled: root.service !== null && !root.service.stateStale
-                  onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry(modelData.id)
+                  onClicked: if (root.service && !root.service.stateStale) root.service.deleteEntry(modelData.id, root.service.resultGeneration)
                 }
               }
             }
@@ -1286,17 +1342,18 @@ KeyboardPanel {
       foreground: root.panelForeground
       selectedText: root.panelUrgent
       fontFamily: root.panelFont
-      onCanceled: root.confirmMode = ""
+      onCanceled: root._resetConfirmState()
       onConfirmed: {
         var mode = root.confirmMode
         var itemId = root.confirmItemId
         var path = root.confirmPath
-        root.confirmMode = ""
-        if (!root.service || root.service.stateStale) return
+        var gen = root.confirmGeneration
+        root._resetConfirmState()
+        if (!root.service || root.service.stateStale || gen !== root.service.resultGeneration) return
         if (mode === "overwrite") {
-          root.service.exportEntry(itemId, path, true)
+          root.service.exportEntry(itemId, path, true, gen)
         } else if (mode === "clear") {
-          root.service.clearHistory()
+          root.service.clearHistory(gen)
         }
       }
     }

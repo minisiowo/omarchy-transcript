@@ -2586,6 +2586,1050 @@ ShellRoot {
         self.assertFalse(res_rows["afterClearRows"]["stateStale"])
         self.assertEqual(res_rows["afterClearRows"]["historyTitles"], [])
 
+    def test_blocker_delayed_export_cannot_reopen_overwrite_or_write_wrong_latest(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else ("Video B" if vid == "BBBBBBBBBBB" else "Tracks")
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Body " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Subcase 1: exact blocker reproduction (queued export overwrite=false behind slow tracks
+        # to existing "Video A.md", Fetch B completes while blocked, tracks releases).
+        # Queued obsolete export must be dropped (never returns "exists", never reopens confirmDialog).
+        def setup_existing_file(root: Path) -> None:
+            self._install_panel_ui_stubs(root)
+            dl = root / "home" / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            (dl / "Video A.md").write_text("ORIGINAL A FILE\n", encoding="utf-8")
+
+        shell_qml_repro = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+    onExportOverwriteNeeded: overwriteSignals += 1
+    onExportCompleted: completedSignals += 1
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property int overwriteSignals: 0
+  property int completedSignals: 0
+  property string confirmAfterFetchB: ""
+  property bool exportOpenAfterFetchB: true
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  function findConfirmDialog(item) {
+    if (!item) return null
+    if (item.cancelText !== undefined && item.confirmText !== undefined && item.opened !== undefined) {
+      return item
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findConfirmDialog(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        // Open Export Latest for A, block aux queue with slow tracks, then submit Export Latest.
+        panel._openExport("latest", svc.latestTitle)
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        panel._submitExport()
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        exportOpenAfterFetchB = panel.exportOpen
+        confirmAfterFetchB = panel.confirmMode
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        var dlg = findConfirmDialog(panel)
+        var reopened = panel.confirmMode !== "" || (dlg && dlg.opened)
+        if (reopened && dlg) {
+          // Simulate user clicking confirm if the dialog was erroneously reopened.
+          dlg.confirmed()
+        }
+        phase = 4
+      } else if (
+        phase === 4 &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        console.log("TEST_RESULT=" + JSON.stringify({
+          exportOpenAfterFetchB: exportOpenAfterFetchB,
+          confirmAfterFetchB: confirmAfterFetchB,
+          finalConfirmMode: panel.confirmMode,
+          finalExportOpen: panel.exportOpen,
+          exportBusy: svc.exportBusy,
+          overwriteSignals: overwriteSignals,
+          completedSignals: completedSignals,
+          latestTitle: svc.latestTitle,
+          statusNotice: svc.statusNotice,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml_repro,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=setup_existing_file,
+        )
+        self.assertFalse(res["exportOpenAfterFetchB"])
+        self.assertEqual(res["confirmAfterFetchB"], "")
+        self.assertEqual(res["finalConfirmMode"], "")
+        self.assertFalse(res["finalExportOpen"])
+        self.assertFalse(res["exportBusy"])
+        self.assertEqual(res["overwriteSignals"], 0)
+        self.assertEqual(res["completedSignals"], 0)
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["statusNotice"], "")
+        self.assertEqual(
+            (root / "home" / "Downloads" / "Video A.md").read_text(encoding="utf-8"),
+            "ORIGINAL A FILE\n",
+        )
+
+        # Subcase 2: queued overwrite=true export behind slow tracks must be dropped when Fetch B runs
+        # (never writes Video B over "Video A.md").
+        shell_qml_queued_overwrite = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+    onExportCompleted: completedSignals += 1
+  }
+  property int phase: 0
+  property int completedSignals: 0
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.exportEntry("latest", "__ROOT__/home/Downloads/Video A.md", true)
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseTracks.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          exportBusy: svc.exportBusy,
+          completedSignals: completedSignals,
+          statusNotice: svc.statusNotice,
+          latestTitle: svc.latestTitle,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_ow, root_ow = self._run_qml_scenario(
+            shell_qml_queued_overwrite,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=setup_existing_file,
+        )
+        self.assertFalse(res_ow["exportBusy"])
+        self.assertEqual(res_ow["completedSignals"], 0)
+        self.assertEqual(res_ow["statusNotice"], "")
+        self.assertEqual(res_ow["latestTitle"], "Video B")
+        flat_notifs = [arg for call in res_ow["notifyCalls"] for arg in call]
+        self.assertNotIn("notify.exported.title", flat_notifs)
+        self.assertEqual(
+            (root_ow / "home" / "Downloads" / "Video A.md").read_text(encoding="utf-8"),
+            "ORIGINAL A FILE\n",
+        )
+
+        # Subcase 3: already-in-flight export response ("exists" or ok:true) delayed until after
+        # Fetch B completes must be discarded (no overwrite reopen, no stale export notice/signal).
+        delay_export_hook = """
+if req.get("action") == "export":
+    (root / "export.in_flight").write_text("1")
+    deadline = time.monotonic() + 8
+    while not (root / "release_export.gate").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+        for mode in ("exists", "success"):
+            with self.subTest(in_flight_export=mode):
+                def setup_inflight(root: Path, _mode: str = mode) -> None:
+                    self._install_panel_ui_stubs(root)
+                    self._install_python_shim(root, delay_export_hook)
+                    dl = root / "home" / "Downloads"
+                    dl.mkdir(parents=True, exist_ok=True)
+                    if _mode == "exists":
+                        (dl / "Video A.md").write_text("ORIGINAL A FILE\n", encoding="utf-8")
+
+                shell_qml_inflight = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+    onExportOverwriteNeeded: overwriteSignals += 1
+    onExportCompleted: completedSignals += 1
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property int overwriteSignals: 0
+  property int completedSignals: 0
+
+  Process {
+    id: waitExportInFlight
+    command: ["test", "-f", "__ROOT__/export.in_flight"]
+    onExited: function(code) {
+      if (code === 0 && phase === 2) {
+        phase = 3
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      }
+    }
+  }
+  Process { id: releaseExport; command: ["touch", "__ROOT__/release_export.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        panel._openExport("latest", svc.latestTitle)
+        panel._submitExport()
+        phase = 2
+      } else if (phase === 2 && !waitExportInFlight.running) {
+        waitExportInFlight.running = true
+      } else if (phase === 3 && !svc.busy) {
+        phase = 4
+        releaseExport.running = true
+      } else if (
+        phase === 4 &&
+        !releaseExport.running &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 5
+        console.log("TEST_RESULT=" + JSON.stringify({
+          confirmMode: panel.confirmMode,
+          exportOpen: panel.exportOpen,
+          exportBusy: svc.exportBusy,
+          overwriteSignals: overwriteSignals,
+          completedSignals: completedSignals,
+          statusNotice: svc.statusNotice,
+          latestTitle: svc.latestTitle,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+                res_inf, _root_inf = self._run_qml_scenario(
+                    shell_qml_inflight,
+                    fake_ytdlp=fake_ytdlp,
+                    fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+                    before_run=setup_inflight,
+                )
+                self.assertEqual(res_inf["confirmMode"], "")
+                self.assertFalse(res_inf["exportOpen"])
+                self.assertFalse(res_inf["exportBusy"])
+                self.assertEqual(res_inf["overwriteSignals"], 0)
+                self.assertEqual(res_inf["completedSignals"], 0)
+                self.assertEqual(res_inf["statusNotice"], "")
+                self.assertEqual(res_inf["latestTitle"], "Video B")
+                flat_notifs = [arg for call in res_inf["notifyCalls"] for arg in call]
+                self.assertNotIn("notify.exported.title", flat_notifs)
+
+    def test_pending_overwrite_and_clear_confirmations_invalidated_when_context_changes(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "BBBBBBBBBBB":
+        (root / "fetch_b.started").write_text("1")
+        deadline = time.monotonic() + 8
+        while not (root / "release_b.gate").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Body " + vid}]}]
+}))
+sys.exit(0)
+"""
+        def setup_env(root: Path) -> None:
+            self._install_panel_ui_stubs(root)
+            dl = root / "home" / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            (dl / "Video A.md").write_text("ORIGINAL A FILE\n", encoding="utf-8")
+
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 5
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property string overwriteConfirmBeforeStartB: ""
+  property string overwriteConfirmWhileBRunning: ""
+  property string clearConfirmBeforeExternalChange: ""
+  property string clearConfirmAfterExternalChange: ""
+
+  Process { id: releaseB; command: ["touch", "__ROOT__/release_b.gate"] }
+  Process {
+    id: waitBStarted
+    command: ["test", "-f", "__ROOT__/fetch_b.started"]
+    onExited: function(code) {
+      if (code === 0 && phase === 3) {
+        overwriteConfirmWhileBRunning = panel.confirmMode
+        phase = 4
+        releaseB.running = true
+      }
+    }
+  }
+  Process {
+    id: clearExternally
+    command: [
+      "python3", "-c",
+      "import json, pathlib; p = pathlib.Path('__ROOT__/runtime/omarchy-transcript/latest.json'); d = json.loads(p.read_text()); d['title'] = 'Video External'; p.write_text(json.dumps(d))"
+    ]
+    onExited: {
+      svc.refreshHistory()
+      phase = 6
+    }
+  }
+
+  function findClearButton(item) {
+    if (!item) return null
+    if (item.tooltipText === "history.clear") return item
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findClearButton(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        panel._openExport("latest", svc.latestTitle)
+        panel._submitExport()
+        phase = 2
+      } else if (phase === 2 && panel.confirmMode === "overwrite") {
+        overwriteConfirmBeforeStartB = panel.confirmMode
+        phase = 3
+        // Starting Fetch B must immediately invalidate the pending overwrite confirmation!
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 3 && !waitBStarted.running) {
+        waitBStarted.running = true
+      } else if (
+        phase === 4 &&
+        !releaseB.running &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        var clearBtn = findClearButton(panel)
+        if (clearBtn) clearBtn.clicked()
+        clearConfirmBeforeExternalChange = panel.confirmMode
+        phase = 5
+        clearExternally.running = true
+      } else if (
+        phase === 6 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        clearConfirmAfterExternalChange = panel.confirmMode
+        phase = 7
+        console.log("TEST_RESULT=" + JSON.stringify({
+          overwriteConfirmBeforeStartB: overwriteConfirmBeforeStartB,
+          overwriteConfirmWhileBRunning: overwriteConfirmWhileBRunning,
+          clearConfirmBeforeExternalChange: clearConfirmBeforeExternalChange,
+          clearConfirmAfterExternalChange: clearConfirmAfterExternalChange,
+          latestTitle: svc.latestTitle
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=setup_env,
+        )
+        self.assertEqual(res["overwriteConfirmBeforeStartB"], "overwrite")
+        self.assertEqual(res["overwriteConfirmWhileBRunning"], "")
+        self.assertEqual(res["clearConfirmBeforeExternalChange"], "clear")
+        self.assertEqual(res["clearConfirmAfterExternalChange"], "")
+        self.assertEqual(res["latestTitle"], "Video External")
+
+    def test_delayed_copy_dropped_on_context_change_and_tracks_superseded_or_busy(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKS11111":
+        gate = root / "tracks1.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        print(json.dumps({
+            "id": vid, "title": "Tracks 1", "channel": "Ch", "duration": 60, "language": "en",
+            "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+            "automatic_captions": {}
+        }))
+        sys.exit(0)
+    if vid == "TRACKS22222":
+        print(json.dumps({
+            "id": vid, "title": "Tracks 2", "channel": "Ch", "duration": 60, "language": "pl",
+            "subtitles": {"pl": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+            "automatic_captions": {}
+        }))
+        sys.exit(0)
+    title = "Video A" if vid == "AAAAAAAAAAA" else "Video B"
+    print(json.dumps({
+        "id": vid, "title": title, "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Body " + vid}]}]
+}))
+sys.exit(0)
+"""
+        # Fetch A copies automatically (pastes 1 & 2 same); Fetch B has clipboard change (paste 4 differs)
+        # so Fetch B ends in manualCopy. A queued copy("latest") from A must be dropped and NOT copy B!
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-changed" if n == 4 else "clip-same")
+"""
+        fake_wl_copy = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+data = sys.stdin.read()
+log = root / "copied.log"
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(data.splitlines()[0] + "\\n")
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+  property var tracksAfterRelease1: null
+
+  Process { id: releaseTracks1; command: ["touch", "__ROOT__/tracks1.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        // Start slow tracks1, queue copyEntry("latest") for A, then supersede tracks with tracks2,
+        // and run Fetch B (which ends in manualCopy).
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS11111")
+        svc.copyEntry("latest")
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKS22222")
+        phase = 2
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 2 && !svc.busy) {
+        phase = 3
+        releaseTracks1.running = true
+      } else if (
+        phase === 3 &&
+        !releaseTracks1.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 4
+        console.log("TEST_RESULT=" + JSON.stringify({
+          statusKind: svc.statusKind,
+          latestTitle: svc.latestTitle,
+          tracksUrl: svc.tracksUrl,
+          trackIds: svc.tracks.map(function(t) { return t.id }),
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            fake_wl_copy=fake_wl_copy,
+        )
+        copied_headers = (root / "copied.log").read_text(encoding="utf-8").splitlines()
+        # Only Video A (from Fetch A auto-copy) should have been copied; queued copy("latest")
+        # must NOT have copied Video B!
+        self.assertEqual(copied_headers, ["# Video A"])
+        self.assertEqual(res["statusKind"], "manualCopy")
+        self.assertEqual(res["latestTitle"], "Video B")
+        self.assertEqual(res["tracksUrl"], "https://www.youtube.com/watch?v=TRACKS22222")
+        # Tracks must be from TRACKS22222 (pl), not superseded TRACKS11111 (en).
+        self.assertTrue(all("pl" in tid for tid in res["trackIds"]), res["trackIds"])
+        flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+        self.assertIn("notify.manualCopy.title", flat_notifs)
+
+    def test_minor_tracks_failure_before_history_refresh_does_not_suppress_manual_copy(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "BADTRACKS11":
+        gate = root / "tracks.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        sys.stderr.write("ERROR: Video unavailable\\n")
+        sys.exit(1)
+    print(json.dumps({
+        "id": vid, "title": "Video B", "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Body B"}]}]
+}))
+sys.exit(0)
+"""
+        fake_wl_paste = """
+import sys
+from pathlib import Path
+root = Path(sys.argv[0]).resolve().parent.parent
+p = root / "paste.count"
+n = int(p.read_text()) if p.exists() else 0
+n += 1
+p.write_text(str(n))
+sys.stdout.write("clip-1" if n == 1 else "clip-2")
+"""
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+
+  Process { id: releaseTracks; command: ["touch", "__ROOT__/tracks.gate"] }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.loadTracks("https://www.youtube.com/watch?v=BADTRACKS11")
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (phase === 1 && !svc.busy) {
+        // Fetch B finished with copied:false (_pendingManualCopy = true), history refresh is queued
+        // behind failing tracks. Release tracks so tracks fails BEFORE history refresh runs.
+        phase = 2
+        releaseTracks.running = true
+      } else if (
+        phase === 2 &&
+        !releaseTracks.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 3
+        console.log("TEST_RESULT=" + JSON.stringify({
+          statusKind: svc.statusKind,
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, _root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+        )
+        self.assertEqual(res["statusKind"], "manualCopy")
+        self.assertTrue(res["latestAvailable"])
+        self.assertEqual(res["latestTitle"], "Video B")
+        flat_notifs = [arg for call in res["notifyCalls"] for arg in call]
+        self.assertIn("notify.manualCopy.title", flat_notifs)
+
+        # Subcase 2: an actual history refresh failure DOES suppress pending manual-copy notification,
+        # even if a subsequent manual refreshHistory() succeeds.
+        fail_first_history_hook = """
+if req.get("action") == "history":
+    cfile = root / "history.count"
+    n = int(cfile.read_text()) if cfile.exists() else 0
+    n += 1
+    cfile.write_text(str(n))
+    if n == 1:
+        sys.stdout.write(json.dumps({"ok": False, "error": "refresh failed"}) + "\\n")
+        sys.stdout.flush()
+        sys.exit(0)
+"""
+        shell_qml_refresh_fail = """
+import QtQuick
+import Quickshell
+import qs.Commons
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  property int phase: 0
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=BBBBBBBBBBB", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        // First post-job refresh failed -> trigger a second refresh; manualCopy must NOT fire.
+        phase = 2
+        svc.refreshHistory()
+      } else if (
+        phase === 2 &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 3
+        console.log("TEST_RESULT=" + JSON.stringify({
+          statusKind: svc.statusKind,
+          latestAvailable: svc.latestAvailable,
+          latestTitle: svc.latestTitle,
+          notifyCalls: Util.calls
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res_rf, _root_rf = self._run_qml_scenario(
+            shell_qml_refresh_fail,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste=fake_wl_paste,
+            before_run=lambda r: self._install_python_shim(r, fail_first_history_hook),
+        )
+        self.assertTrue(res_rf["latestAvailable"])
+        self.assertEqual(res_rf["latestTitle"], "Video B")
+        self.assertNotEqual(res_rf["statusKind"], "manualCopy")
+        flat_rf_notifs = [arg for call in res_rf["notifyCalls"] for arg in call]
+        self.assertNotIn("notify.manualCopy.title", flat_rf_notifs)
+
+    def test_valid_overwrite_confirmation_succeeds_and_delayed_copy_and_tracks_preserve_status(self) -> None:
+        fake_ytdlp = """
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+vid = args[-1].split("v=")[-1]
+root = Path(sys.argv[0]).resolve().parent.parent
+if "--dump-single-json" in args:
+    if vid == "TRACKSOK111":
+        gate = root / "tracks_ok.gate"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        print(json.dumps({
+            "id": vid, "title": "Tracks OK", "channel": "Ch", "duration": 60, "language": "en",
+            "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+            "automatic_captions": {}
+        }))
+        sys.exit(0)
+    if vid == "FAILFETCH11":
+        sys.stderr.write("ERROR: Private video\\n")
+        sys.exit(1)
+    print(json.dumps({
+        "id": vid, "title": "Video A", "channel": "Ch", "duration": 60, "language": "en",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://invalid.local/sub"}]},
+        "automatic_captions": {}
+    }))
+    sys.exit(0)
+out = args[args.index("-o") + 1]
+Path(out + ".en.json3").write_text(json.dumps({
+    "events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "Transcript A"}]}]
+}))
+sys.exit(0)
+"""
+        def setup_env(root: Path) -> None:
+            self._install_panel_ui_stubs(root)
+            dl = root / "home" / "Downloads"
+            dl.mkdir(parents=True, exist_ok=True)
+            (dl / "Video A.md").write_text("OLD CONTENT\n", encoding="utf-8")
+
+        shell_qml = """
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "./Plugin" as P
+
+ShellRoot {
+  P.Service {
+    id: svc
+    historyLimit: 0
+  }
+  P.TranscriptPanel {
+    id: panel
+    service: svc
+    open: true
+  }
+  property int phase: 0
+  property string noticeAfterOverwrite: ""
+  property bool exportOpenAfterOverwrite: true
+  property string confirmModeAfterOverwrite: "unset"
+  property string statusBeforeTracksOk: ""
+  property string errorBeforeTracksOk: ""
+
+  Process { id: releaseTracksOk; command: ["touch", "__ROOT__/tracks_ok.gate"] }
+
+  function findConfirmDialog(item) {
+    if (!item) return null
+    if (item.cancelText !== undefined && item.confirmText !== undefined && item.opened !== undefined) {
+      return item
+    }
+    var ch = item.children || []
+    for (var i = 0; i < ch.length; i++) {
+      var found = findConfirmDialog(ch[i])
+      if (found) return found
+    }
+    return null
+  }
+
+  Timer {
+    interval: 40
+    repeat: true
+    running: true
+    onTriggered: {
+      if (phase === 0 && !svc.historyLoading && svc._auxCurrent === null && svc._auxQueue.length === 0) {
+        phase = 1
+        svc.fetchUrl("https://www.youtube.com/watch?v=AAAAAAAAAAA", "")
+      } else if (
+        phase === 1 &&
+        !svc.busy &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        // Legitimate overwrite flow with unchanged context must still succeed.
+        panel._openExport("latest", svc.latestTitle)
+        panel._submitExport()
+        phase = 2
+      } else if (phase === 2 && panel.confirmMode === "overwrite") {
+        var dlg = findConfirmDialog(panel)
+        phase = 3
+        dlg.confirmed()
+      } else if (
+        phase === 3 &&
+        !svc.exportBusy &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        noticeAfterOverwrite = svc.statusNotice
+        exportOpenAfterOverwrite = panel.exportOpen
+        confirmModeAfterOverwrite = panel.confirmMode
+        // Now verify delayed tracks success after a newer fetch error does NOT wipe the fetch error.
+        phase = 4
+        svc.loadTracks("https://www.youtube.com/watch?v=TRACKSOK111")
+        svc.fetchUrl("https://www.youtube.com/watch?v=FAILFETCH11", "")
+      } else if (phase === 4 && !svc.busy) {
+        statusBeforeTracksOk = svc.statusKind
+        errorBeforeTracksOk = svc.lastError
+        phase = 5
+        releaseTracksOk.running = true
+      } else if (
+        phase === 5 &&
+        !releaseTracksOk.running &&
+        !svc.tracksLoading &&
+        !svc.historyLoading &&
+        svc._auxCurrent === null &&
+        svc._auxQueue.length === 0
+      ) {
+        phase = 6
+        console.log("TEST_RESULT=" + JSON.stringify({
+          exportOpen: exportOpenAfterOverwrite,
+          confirmMode: confirmModeAfterOverwrite,
+          statusNotice: noticeAfterOverwrite,
+          statusBeforeTracksOk: statusBeforeTracksOk,
+          errorBeforeTracksOk: errorBeforeTracksOk,
+          statusAfterTracksOk: svc.statusKind,
+          errorAfterTracksOk: svc.lastError,
+          trackCount: svc.tracks.length
+        }))
+        Qt.quit()
+      }
+    }
+  }
+
+  Timer {
+    interval: 10000
+    running: true
+    onTriggered: Qt.quit()
+  }
+}
+"""
+        res, root = self._run_qml_scenario(
+            shell_qml,
+            fake_ytdlp=fake_ytdlp,
+            fake_wl_paste="import sys; sys.stdout.write('clip-same')",
+            before_run=setup_env,
+        )
+        self.assertFalse(res["exportOpen"])
+        self.assertEqual(res["confirmMode"], "")
+        self.assertNotEqual(res["statusNotice"], "")
+        exported_text = (root / "home" / "Downloads" / "Video A.md").read_text(encoding="utf-8")
+        self.assertIn("Transcript A", exported_text)
+        # Delayed tracks success must populate tracks WITHOUT clearing the newer fetch error.
+        self.assertGreater(res["trackCount"], 0)
+        self.assertEqual(res["statusBeforeTracksOk"], "error")
+        self.assertEqual(res["statusAfterTracksOk"], "error")
+        self.assertEqual(res["errorAfterTracksOk"], res["errorBeforeTracksOk"])
+        self.assertNotEqual(res["errorAfterTracksOk"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

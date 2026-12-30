@@ -33,7 +33,11 @@ function loadLogic() {
     "normalizeShortcutChord",
     "scriptPathFromUrl",
     "isHistoryMutationAction",
+    "isResultContextAction",
     "shouldSkipQueuedHistory",
+    "shouldSkipQueuedResultAction",
+    "shouldSkipQueuedTracks",
+    "didResultStateChange",
     "hasPendingStateSync",
     "planJobCompletion",
     "reconcileHistoryResponse"
@@ -169,6 +173,41 @@ test("shouldSkipQueuedHistory skips only stale history revisions regardless of h
 
   const current = { req: { action: "history" }, historyRevision: 3 }
   assert.equal(Logic.shouldSkipQueuedHistory(current, 3), false)
+})
+
+test("result context helpers detect and skip obsolete queued export, copy, and tracks requests", () => {
+  assert.equal(Logic.isResultContextAction("export"), true)
+  assert.equal(Logic.isResultContextAction("copy"), true)
+  for (const action of ["history", "tracks", "paste", "delete", "clear", "shortcutGet", "shortcutSet", ""]) {
+    assert.equal(Logic.isResultContextAction(action), false, `expected false for ${action}`)
+  }
+
+  assert.equal(Logic.shouldSkipQueuedResultAction({ req: { action: "export", overwrite: true }, resultGeneration: 2 }, 3), true)
+  assert.equal(Logic.shouldSkipQueuedResultAction({ req: { action: "export", overwrite: false }, resultGeneration: 3 }, 3), false)
+  assert.equal(Logic.shouldSkipQueuedResultAction({ req: { action: "copy" }, resultGeneration: 2 }, 3), true)
+  assert.equal(Logic.shouldSkipQueuedResultAction({ req: { action: "copy" }, resultGeneration: 3 }, 3), false)
+  assert.equal(Logic.shouldSkipQueuedResultAction({ req: { action: "delete" }, resultGeneration: 1 }, 3), false)
+
+  assert.equal(Logic.shouldSkipQueuedTracks({ req: { action: "tracks" }, tracksRevision: 1 }, 2), true)
+  assert.equal(Logic.shouldSkipQueuedTracks({ req: { action: "tracks" }, tracksRevision: 2 }, 2), false)
+  assert.equal(Logic.shouldSkipQueuedTracks({ req: { action: "history" }, tracksRevision: 1 }, 2), false)
+})
+
+test("didResultStateChange detects latest or history item ID changes only", () => {
+  const base = {
+    latestAvailable: true,
+    latestTitle: "Video A",
+    historyItems: [{ id: "id1", title: "Video A" }, { id: "id2", title: "Video B" }]
+  }
+  assert.equal(Logic.didResultStateChange(base, {
+    latestAvailable: true,
+    latestTitle: "Video A",
+    historyItems: [{ id: "id1", title: "Video A" }, { id: "id2", title: "Video B" }]
+  }), false)
+  assert.equal(Logic.didResultStateChange(base, { ...base, latestAvailable: false }), true)
+  assert.equal(Logic.didResultStateChange(base, { ...base, latestTitle: "Video Z" }), true)
+  assert.equal(Logic.didResultStateChange(base, { ...base, historyItems: [{ id: "id1" }] }), true)
+  assert.equal(Logic.didResultStateChange(base, { ...base, historyItems: [{ id: "id2" }, { id: "id1" }] }), true)
 })
 
 test("hasPendingStateSync detects in-flight or queued mutations and current-revision refreshes", () => {
@@ -472,4 +511,52 @@ test("reconcileHistoryResponse reconciles items, latestAvailable, latestTitle, a
       clearPendingManualCopy: false
     }
   )
+
+  // Unrelated aux failure (e.g. failed tracks setting statusKind:"error") before history refresh
+  // must NOT suppress a pending manual-copy promotion/notification when the refresh succeeds.
+  assert.deepEqual(
+    Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 11,
+        historyLimit: 0,
+        latestAvailable: false,
+        latestTitle: "",
+        statusKind: "error",
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
+      },
+      { historyRevision: 11 },
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B" }
+    ),
+    {
+      apply: true,
+      items: [],
+      latestAvailable: true,
+      latestTitle: "Video B",
+      statusKind: "manualCopy",
+      latestCleared: false,
+      notifyManualCopy: true,
+      clearPendingManualCopy: true
+    }
+  )
+
+  // Busy, canceled, or success statuses do not get overwritten by pendingManualCopy.
+  for (const statusKind of ["busy", "canceled", "success"]) {
+    const res = Logic.reconcileHistoryResponse(
+      {
+        historyRevision: 12,
+        historyLimit: 0,
+        latestAvailable: false,
+        latestTitle: "",
+        statusKind,
+        pendingManualCopy: true,
+        pendingManualCopyTitle: "Video B"
+      },
+      { historyRevision: 12 },
+      { ok: true, items: [], latestAvailable: true, latestTitle: "Video B" }
+    )
+    assert.equal(res.statusKind, statusKind)
+    assert.equal(res.notifyManualCopy, false)
+    assert.equal(res.clearPendingManualCopy, true)
+  }
 })

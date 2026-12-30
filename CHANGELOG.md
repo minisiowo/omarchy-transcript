@@ -17,7 +17,8 @@ Security fixes from the Omarchy Marketplace review.
 
 ### Fixed
 
-- The panel hides stale latest-result actions and disables affected history-row actions while a post-job, delete, or clear refresh is pending.
+- The panel hides stale latest-result actions, disables affected history-row actions while a post-job, delete, or clear refresh is pending, drops obsolete queued export/copy requests, and discards delayed responses or pending confirmations whose transcript context has changed.
+- Unrelated subtitle-track lookup failures before a post-job history refresh no longer suppress the deferred manual-copy notification.
 - The panel refreshes history and the latest result after a failed, timed-out or overlapping delete or clear.
 - History clear and delete surface directory/entry inspection errors instead of returning success while leaving entry files on disk.
 

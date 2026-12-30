@@ -41,6 +41,7 @@ Item {
   property bool latestAvailable: false
   property string latestTitle: ""
   property bool stateStale: false
+  property int resultGeneration: 0
 
   // Auxiliary UI state (history / tracks / export / shortcut).
   property bool historyLoading: false
@@ -68,11 +69,12 @@ Item {
   property var _auxCurrent: null
   property bool _auxTimedOut: false
   property int _historyRevision: 0
+  property int _tracksRevision: 0
 
   signal panelRequested(string action)
   signal pasteReceived(string url)
-  signal exportOverwriteNeeded(string itemId, string path)
-  signal exportCompleted(string path)
+  signal exportOverwriteNeeded(string itemId, string path, int generation)
+  signal exportCompleted(string itemId, string path, int generation)
   signal settingsSaved()
   signal latestCleared()
 
@@ -198,6 +200,7 @@ Item {
   function _startJob(req, action, url, track) {
     successResetTimer.stop()
     root._jobInFlight = true
+    root._bumpResultGeneration()
     root._jobCanceled = false
     root._jobTimedOut = false
     root._pendingManualCopy = false
@@ -233,6 +236,7 @@ Item {
     root.activeAction = ""
     root.activeTrack = ""
     root.stateStale = true
+    root._bumpResultGeneration()
 
     if (root._jobCanceled) {
       root._jobCanceled = false
@@ -297,69 +301,111 @@ Item {
     root._enqueueAux(
       root._baseRequest("history"),
       10000,
-      root._historyRevision
+      { historyRevision: root._historyRevision }
     )
   }
 
   function loadTracks(url) {
     var cleaned = Logic.sanitizeUrlInput(url)
     if (cleaned === "") {
-      root.lastError = strings.t("error.emptyUrl")
-      root.statusKind = "error"
+      if (!root.busy) {
+        root.lastError = strings.t("error.emptyUrl")
+        root.statusKind = "error"
+      }
       return
     }
+    root._tracksRevision += 1
     root.tracksLoading = true
     root.tracksUrl = cleaned
     root.tracks = []
-    root.lastError = ""
+    if (!root.busy) root.lastError = ""
     var req = root._baseRequest("tracks")
     req.url = cleaned
-    root._enqueueAux(req, 30000)
+    root._enqueueAux(req, 30000, {
+      tracksRevision: root._tracksRevision,
+      resultGeneration: root.resultGeneration
+    })
   }
 
   function requestPaste() {
     root._enqueueAux(root._baseRequest("paste"), 5000)
   }
 
-  function copyEntry(itemId) {
+  function copyEntry(itemId, expectedGeneration) {
     var id = Logic.safePlainText(itemId, 128)
-    if (id === "") return
+    if (id === "" || root.stateStale) return false
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== null &&
+      Number(expectedGeneration) !== root.resultGeneration
+    ) {
+      return false
+    }
     var req = root._baseRequest("copy")
     req.id = id
-    root._enqueueAux(req, 10000)
+    root._enqueueAux(req, 10000, { resultGeneration: root.resultGeneration })
+    return true
   }
 
-  function deleteEntry(itemId) {
+  function deleteEntry(itemId, expectedGeneration) {
     var id = Logic.safePlainText(itemId, 128)
-    if (id === "") return
+    if (id === "") return false
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== null &&
+      (root.stateStale || Number(expectedGeneration) !== root.resultGeneration)
+    ) {
+      return false
+    }
     root._historyRevision += 1
     root.stateStale = true
+    root._bumpResultGeneration()
     var req = root._baseRequest("delete")
     req.id = id
     root._enqueueAux(req, 10000)
+    return true
   }
 
-  function clearHistory() {
+  function clearHistory(expectedGeneration) {
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== null &&
+      (root.stateStale || Number(expectedGeneration) !== root.resultGeneration)
+    ) {
+      return false
+    }
     root._historyRevision += 1
     root.stateStale = true
+    root._bumpResultGeneration()
     root._enqueueAux(root._baseRequest("clear"), 10000)
+    return true
   }
 
-  function exportEntry(itemId, destinationPath, overwrite) {
+  function exportEntry(itemId, destinationPath, overwrite, expectedGeneration) {
     var id = Logic.safePlainText(itemId, 128)
     var dest = Logic.safePlainText(destinationPath, 1024)
-    if (id === "") return
+    if (id === "" || root.stateStale) return false
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== null &&
+      Number(expectedGeneration) !== root.resultGeneration
+    ) {
+      return false
+    }
     if (dest === "") {
-      root.lastError = strings.t("error.emptyPath")
-      root.statusKind = "error"
-      return
+      if (!root.busy) {
+        root.lastError = strings.t("error.emptyPath")
+        root.statusKind = "error"
+      }
+      return false
     }
     root.exportBusy = true
     var req = root._baseRequest("export")
     req.id = id
     req.path = dest
     req.overwrite = overwrite === true
-    root._enqueueAux(req, 15000)
+    root._enqueueAux(req, 15000, { resultGeneration: root.resultGeneration })
+    return true
   }
 
   function clearShortcutFeedback() {
@@ -402,26 +448,86 @@ Item {
     return false
   }
 
+  function _hasCurrentExportQueued() {
+    for (var i = 0; i < root._auxQueue.length; i++) {
+      var item = root._auxQueue[i]
+      if (
+        item && item.req && item.req.action === "export" &&
+        !Logic.shouldSkipQueuedResultAction(item, root.resultGeneration)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function _hasCurrentTracksQueued() {
+    for (var i = 0; i < root._auxQueue.length; i++) {
+      var item = root._auxQueue[i]
+      if (
+        item && item.req && item.req.action === "tracks" &&
+        !Logic.shouldSkipQueuedTracks(item, root._tracksRevision)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function _pruneObsoleteResultActions() {
+    if (root._auxQueue.length > 0) {
+      var kept = []
+      for (var i = 0; i < root._auxQueue.length; i++) {
+        var item = root._auxQueue[i]
+        if (Logic.shouldSkipQueuedResultAction(item, root.resultGeneration)) {
+          continue
+        }
+        kept.push(item)
+      }
+      if (kept.length !== root._auxQueue.length) {
+        root._auxQueue = kept
+      }
+    }
+    var runningCurrentExport = !!(
+      root._auxCurrent &&
+      root._auxCurrent.req &&
+      root._auxCurrent.req.action === "export" &&
+      !Logic.shouldSkipQueuedResultAction(root._auxCurrent, root.resultGeneration)
+    )
+    if (!runningCurrentExport && !root._hasCurrentExportQueued()) {
+      root.exportBusy = false
+    }
+  }
+
+  function _bumpResultGeneration() {
+    root.resultGeneration += 1
+    root._pruneObsoleteResultActions()
+  }
+
   function _clearStaleAfterFailedRefresh() {
     var hadLatest = root.latestAvailable || root.latestTitle !== "" || root.statusKind === "manualCopy"
-    root.stateStale = false
     root.latestAvailable = false
     root.latestTitle = ""
     root.historyItems = []
     if (root.statusKind === "manualCopy") {
       root.statusKind = "idle"
     }
+    root._bumpResultGeneration()
+    root.stateStale = false
     if (hadLatest) {
       root.latestCleared()
     }
   }
 
-  function _enqueueAux(req, timeoutMs, historyRevision) {
+  function _enqueueAux(req, timeoutMs, meta) {
+    var info = meta || {}
     var queue = root._auxQueue.slice()
     queue.push({
       req: req,
       timeoutMs: timeoutMs || 10000,
-      historyRevision: historyRevision || 0
+      historyRevision: info.historyRevision || 0,
+      resultGeneration: info.resultGeneration === undefined ? 0 : info.resultGeneration,
+      tracksRevision: info.tracksRevision || 0
     })
     root._auxQueue = queue
     if (!auxProcess.running) root._pumpAux()
@@ -432,10 +538,22 @@ Item {
     var queue = root._auxQueue.slice()
     var next = null
     var skippedHistory = false
+    var skippedExport = false
+    var skippedTracks = false
     while (queue.length > 0) {
       var candidate = queue.shift()
       if (Logic.shouldSkipQueuedHistory(candidate, root._historyRevision)) {
         skippedHistory = true
+        continue
+      }
+      if (Logic.shouldSkipQueuedResultAction(candidate, root.resultGeneration)) {
+        if (candidate && candidate.req && candidate.req.action === "export") {
+          skippedExport = true
+        }
+        continue
+      }
+      if (Logic.shouldSkipQueuedTracks(candidate, root._tracksRevision)) {
+        skippedTracks = true
         continue
       }
       next = candidate
@@ -448,6 +566,20 @@ Item {
       !root._hasCurrentHistoryQueued()
     ) {
       root.historyLoading = false
+    }
+    if (
+      skippedExport &&
+      (!next || !next.req || next.req.action !== "export") &&
+      !root._hasCurrentExportQueued()
+    ) {
+      root.exportBusy = false
+    }
+    if (
+      skippedTracks &&
+      (!next || !next.req || next.req.action !== "tracks") &&
+      !root._hasCurrentTracksQueued()
+    ) {
+      root.tracksLoading = false
     }
     if (
       root.stateStale &&
@@ -485,10 +617,12 @@ Item {
     root._auxCurrent = null
     var req = current ? current.req : null
     var action = req ? String(req.action || "") : ""
+    var isCurrentResult = !!(current && current.resultGeneration === root.resultGeneration)
+    var isCurrentTracks = !!(current && current.tracksRevision === root._tracksRevision)
 
     if (action === "history" && !root._hasCurrentHistoryQueued()) root.historyLoading = false
-    if (action === "tracks") root.tracksLoading = false
-    if (action === "export") root.exportBusy = false
+    if (action === "tracks" && !root._hasCurrentTracksQueued()) root.tracksLoading = false
+    if (action === "export" && !root._hasCurrentExportQueued()) root.exportBusy = false
     if (action === "shortcutGet") root.shortcutLoading = false
     if (action === "shortcutSet") root.shortcutSaving = false
 
@@ -512,6 +646,16 @@ Item {
       } else if (action === "shortcutGet" || action === "shortcutSet") {
         root.shortcutFeedback = strings.t("error.timeout")
         root.shortcutFeedbackKind = "error"
+      } else if (Logic.isResultContextAction(action)) {
+        if (isCurrentResult && !root.busy) {
+          root.lastError = strings.t("error.timeout")
+          root.statusKind = "error"
+        }
+      } else if (action === "tracks") {
+        if (isCurrentTracks && !root.busy) {
+          root.lastError = strings.t("error.timeout")
+          root.statusKind = "error"
+        }
       } else if (action !== "paste") {
         if (!root.busy) {
           root.lastError = strings.t("error.timeout")
@@ -547,11 +691,26 @@ Item {
         root._pendingManualCopyTitle = ""
       }
       if (reconciled.apply) {
-        root.stateStale = false
+        var resultStateChanged = Logic.didResultStateChange(
+          {
+            latestAvailable: root.latestAvailable,
+            latestTitle: root.latestTitle,
+            historyItems: root.historyItems
+          },
+          {
+            latestAvailable: reconciled.latestAvailable,
+            latestTitle: reconciled.latestTitle,
+            historyItems: reconciled.items
+          }
+        )
         root.historyItems = reconciled.items
         root.latestAvailable = reconciled.latestAvailable
         root.latestTitle = reconciled.latestTitle
         root.statusKind = reconciled.statusKind
+        if (resultStateChanged) {
+          root._bumpResultGeneration()
+        }
+        root.stateStale = false
         if (reconciled.latestCleared) {
           root.latestCleared()
         }
@@ -571,28 +730,40 @@ Item {
         }
       }
     } else if (action === "tracks") {
-      if (res.ok === true) {
-        root.tracks = Logic.sanitizeTracks(res.tracks)
-        root.lastError = ""
-        if (root.statusKind === "error") root.statusKind = "idle"
-      } else {
-        root.tracks = []
-        root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
-        root.statusKind = "error"
+      if (isCurrentTracks) {
+        if (res.ok === true) {
+          root.tracks = Logic.sanitizeTracks(res.tracks)
+          if (isCurrentResult && !root.busy) {
+            root.lastError = ""
+            if (root.statusKind === "error") root.statusKind = "idle"
+          }
+        } else {
+          root.tracks = []
+          if (!root.busy) {
+            root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+            root.statusKind = "error"
+          }
+        }
       }
     } else if (action === "paste") {
       if (res.ok === true && res.url) {
         root.pasteReceived(Logic.sanitizeUrlInput(res.url))
       }
     } else if (action === "copy") {
-      if (res.ok === true) {
-        root.statusKind = "success"
-        root.lastError = ""
-        root._notify(strings.t("notify.copied.title"), strings.t("notify.copied.body"), false)
-        successResetTimer.restart()
-      } else {
-        root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
-        root.statusKind = "error"
+      if (isCurrentResult) {
+        if (res.ok === true) {
+          if (!root.busy) {
+            root.statusKind = "success"
+            successResetTimer.restart()
+          }
+          root.lastError = ""
+          root._notify(strings.t("notify.copied.title"), strings.t("notify.copied.body"), false)
+        } else {
+          if (!root.busy) {
+            root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+            root.statusKind = "error"
+          }
+        }
       }
     } else if (Logic.isHistoryMutationAction(action)) {
       if (res.ok !== true) {
@@ -601,18 +772,24 @@ Item {
       }
       root.refreshHistory()
     } else if (action === "export") {
-      if (res.ok === true) {
-        var savedPath = Logic.safePlainText(req ? req.path : "", 240)
-        root.statusNotice = strings.t("export.saved").arg(savedPath)
-        root.lastError = ""
-        if (root.statusKind === "error") root.statusKind = "idle"
-        root._notify(strings.t("notify.exported.title"), savedPath, false)
-        root.exportCompleted(savedPath)
-      } else if (res.error === "exists" && req) {
-        root.exportOverwriteNeeded(String(req.id || ""), String(req.path || ""))
-      } else {
-        root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
-        root.statusKind = "error"
+      if (isCurrentResult) {
+        if (res.ok === true) {
+          var savedPath = Logic.safePlainText(req ? req.path : "", 240)
+          root.statusNotice = strings.t("export.saved").arg(savedPath)
+          root.lastError = ""
+          if (!root.busy && root.statusKind === "error") root.statusKind = "idle"
+          root._notify(strings.t("notify.exported.title"), savedPath, false)
+          root.exportCompleted(String(req ? (req.id || "") : ""), savedPath, current.resultGeneration)
+        } else if (res.error === "exists" && req) {
+          if (!root.stateStale) {
+            root.exportOverwriteNeeded(String(req.id || ""), String(req.path || ""), current.resultGeneration)
+          }
+        } else {
+          if (!root.busy) {
+            root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
+            root.statusKind = "error"
+          }
+        }
       }
     } else if (action === "shortcutGet") {
       if (res.ok === true) {
