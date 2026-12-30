@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.1 — 2026-12-30
+
+Security fixes from the Omarchy Marketplace review.
+
+### Security
+
+- Clipboard and `yt-dlp` output is limited while it is being read, and fallback subtitle downloads are limited on disk while they run. A process that exceeds a limit is killed together with its process group.
+- Cookie files must be regular files (no symlinks) owned by you with no group or other access (`chmod 600`). `yt-dlp` receives a private temporary copy.
+- History updates from concurrent fetch, delete and clear operations are serialized with a file lock.
+- Cancelling or timing out a request now stops `yt-dlp` and removes temporary files.
+
+### Changed
+
+- An existing cookie file with unsafe permissions is now reported as an error instead of being used.
+- Cookie updates made by `yt-dlp` are no longer written back to your `cookies.txt`.
+
 ## 1.0.0 — 2026-12-22
 
 Initial release of Omarchy Transcript (`io.github.minisiowo.transcript`).

@@ -2429,7 +2429,16 @@ def handle_request(
     raise BackendError(f"Unknown action: {action!r}")
 
 
+def _exit_on_termination(signum: int, _frame: Any) -> None:
+    # Cancel/timeout in the panel sends SIGTERM. Unwind normally so child process
+    # groups are killed and temporary files (including cookie copies) are removed.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    signal.signal(signal.SIGTERM, _exit_on_termination)
+    signal.signal(signal.SIGHUP, _exit_on_termination)
     try:
         raw_stdin = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         if len(raw_stdin) > MAX_REQUEST_BYTES:

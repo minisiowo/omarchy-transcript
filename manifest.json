@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.minisiowo.transcript",
   "name": "Transcript",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Dominik Mikolajczyk",
   "license": "MIT",
   "description": "Copy YouTube transcripts as clean Markdown from the bar, keyboard shortcuts, or launcher.",
