@@ -292,7 +292,7 @@ ShellRoot {
         self.assertEqual(res["statusKind"], "error")
         self.assertIn("not found", res["lastError"].lower())
 
-    @unittest.skipIf(os.geteuid() == 0, "root ignores directory chmod 0500")
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory chmod 000")
     def test_finding1_failed_clear_recovers_stale_history(self) -> None:
         fake_ytdlp = """
 import json, sys, time
@@ -334,7 +334,7 @@ ShellRoot {
 
   Process {
     id: lockEntriesDir
-    command: ["chmod", "500", "__ROOT__/data/omarchy-transcript/entries"]
+    command: ["chmod", "000", "__ROOT__/data/omarchy-transcript/entries"]
     onExited: {
       svc.clearHistory()
       releaseTracks.running = true

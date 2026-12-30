@@ -15,6 +15,10 @@ Security fixes from the Omarchy Marketplace review.
 - History updates from concurrent fetch, delete and clear operations are serialized with a file lock. Index read errors fail safely without overwriting history, corrupt indexes are backed up before recovery, and delete/clear/eviction update `index.json` before removing entry files.
 - Bounded subprocesses run in their own process group with `SIGTERM`/`SIGHUP` deferred across process creation (without leaving signals blocked in the child). On timeout, limit violation, non-zero exit, or cancellation, the backend sends `SIGKILL` to the child's process group before reaping the leader (avoiding PID-reuse races) and removes temporary files; descendants that intentionally detach into a new process group or session cannot be reached by process-group signals.
 
+### Fixed
+
+- The panel refreshes history and the latest result after a failed, timed-out or overlapping delete or clear.
+
 ### Changed
 
 - An existing cookie file with unsafe permissions is now reported as an error instead of being used.

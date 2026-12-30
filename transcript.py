@@ -2591,36 +2591,12 @@ def _perform_fetch_and_store(
 
 
 def _read_latest_status(storage: Storage) -> tuple[bool, str]:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     try:
-        fd = os.open(str(storage.latest_path), flags)
-    except OSError:
-        return False, ""
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return False, ""
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            raw = handle.read(MAX_YTDLP_JSON_BYTES + 1)
-    except OSError:
-        return False, ""
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    if len(raw) > MAX_YTDLP_JSON_BYTES:
-        return False, ""
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        raw = _read_bounded_file_bytes(
+            storage.latest_path, MAX_STORED_ENTRY_BYTES, "latest transcript", allow_missing=True
+        )
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (BackendError, UnicodeDecodeError, ValueError, RecursionError):
         return False, ""
     if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
         return False, ""
