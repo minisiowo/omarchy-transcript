@@ -16,8 +16,11 @@ import html
 import json
 import os
 import re
+import resource
 import secrets
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -58,9 +61,14 @@ MAX_LIMIT = 500
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_URL_LENGTH = 2048
 MAX_PATH_LENGTH = 4096
+MAX_CLIPBOARD_BYTES = 1 * 1024 * 1024
+MAX_CLIPBOARD_STDERR_BYTES = 64 * 1024
 MAX_YTDLP_JSON_BYTES = 20 * 1024 * 1024
+MAX_YTDLP_STDERR_BYTES = 256 * 1024
+MAX_YTDLP_CLI_STDOUT_BYTES = 256 * 1024
 MAX_SUBTITLE_BYTES = 10 * 1024 * 1024
 MAX_COOKIES_BYTES = 1 * 1024 * 1024
+MAX_SUBTITLE_WORKDIR_FILES = 64
 YTDLP_TIMEOUT_SECONDS = 30
 SUBTITLE_HTTP_TIMEOUT_SECONDS = 15
 CLIPBOARD_TIMEOUT_SECONDS = 5
@@ -101,6 +109,10 @@ HYPRCTL_TIMEOUT_SECONDS = 5
 
 class BackendError(Exception):
     """Structured error returned to the caller as {ok: false, error: ...}."""
+
+
+class ClipboardTooLargeError(BackendError):
+    """Raised when clipboard content exceeds MAX_CLIPBOARD_BYTES."""
 
 
 # ---------------------------------------------------------------------------
@@ -279,26 +291,263 @@ def sanitize_single_line(text: Any, fallback: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Bounded subprocess execution
+# ---------------------------------------------------------------------------
+
+
+class _ProcessTimeoutError(Exception):
+    """Internal error raised when a bounded subprocess exceeds its timeout."""
+
+
+class _ProcessOutputLimitError(Exception):
+    """Internal error raised when a bounded subprocess exceeds stdout/stderr caps."""
+
+    def __init__(self, stream: str, limit: int) -> None:
+        super().__init__(f"{stream} exceeded {limit} bytes")
+        self.stream = stream
+        self.limit = limit
+
+
+class _ProcessDiskLimitError(Exception):
+    """Internal error raised when a bounded subprocess exceeds temp dir limits."""
+
+
+class _ProcessResult:
+    __slots__ = ("returncode", "stdout", "stderr")
+
+    def __init__(self, returncode: int, stdout: bytes, stderr: bytes) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _apply_fsize_limit(limit_bytes: int) -> None:
+    if limit_bytes < 0:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    target_hard = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+    target_soft = target_hard if soft == resource.RLIM_INFINITY else min(target_hard, soft)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (target_soft, target_hard))
+
+
+def _is_fsize_error(returncode: int, stderr: str) -> bool:
+    if hasattr(signal, "SIGXFSZ") and returncode == -signal.SIGXFSZ:
+        return True
+    lower = stderr.lower()
+    efbig_msg = os.strerror(errno.EFBIG).lower()
+    return (
+        "file too large" in lower
+        or (bool(efbig_msg) and efbig_msg in lower)
+        or f"errno {errno.EFBIG}" in lower
+    )
+
+
+def _check_dir_limits(root: Path, max_bytes: int, max_files: int | None = None) -> None:
+    total_bytes = 0
+    total_entries = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    stack = [root]
+
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        for entry in entries:
+            total_entries += 1
+            if max_files is not None and total_entries > max_files:
+                raise _ProcessDiskLimitError()
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(Path(entry.path))
+            elif stat.S_ISREG(st.st_mode):
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in seen_inodes:
+                    continue
+                seen_inodes.add(inode_key)
+                total_bytes += st.st_size
+                if total_bytes > max_bytes:
+                    raise _ProcessDiskLimitError()
+
+
+def _kill_and_reap_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the child's entire process group and reap the child process."""
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    if proc.returncode is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            pass
+
+
+def _run_bounded_process(
+    cmd: list[str],
+    *,
+    timeout: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+    preexec_fn: Any = None,
+    watch_dir: Path | None = None,
+    max_dir_bytes: int | None = None,
+    max_dir_files: int | None = None,
+    poll_interval: float = 0.05,
+) -> _ProcessResult:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=preexec_fn,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+
+    def _check_watch_dir() -> None:
+        if watch_dir is not None and max_dir_bytes is not None:
+            _check_dir_limits(
+                watch_dir,
+                max_bytes=max_dir_bytes,
+                max_files=max_dir_files,
+            )
+
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+        while selector.get_map():
+            _check_watch_dir()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _ProcessTimeoutError()
+
+            wait_timeout = min(remaining, poll_interval) if watch_dir is not None else remaining
+            events = selector.select(timeout=wait_timeout)
+
+            for key, _ in events:
+                stream_name: str = key.data
+                fd = key.fd
+                if stream_name == "stdout":
+                    buf = stdout_buf
+                    limit = max_stdout_bytes
+                else:
+                    buf = stderr_buf
+                    limit = max_stderr_bytes
+
+                read_size = min(65536, (limit - len(buf)) + 1)
+                try:
+                    chunk = os.read(fd, read_size)
+                except (BlockingIOError, InterruptedError):
+                    continue
+
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    try:
+                        key.fileobj.close()
+                    except OSError:
+                        pass
+                    continue
+
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise _ProcessOutputLimitError(stream_name, limit)
+
+            _check_watch_dir()
+
+        while True:
+            _check_watch_dir()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _ProcessTimeoutError()
+            wait_step = min(remaining, poll_interval) if watch_dir is not None else remaining
+            try:
+                returncode = proc.wait(timeout=wait_step)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        _check_watch_dir()
+        return _ProcessResult(returncode, bytes(stdout_buf), bytes(stderr_buf))
+    except BaseException:
+        _kill_and_reap_process_group(proc)
+        raise
+    finally:
+        selector.close()
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Clipboard (wl-paste / wl-copy)
 # ---------------------------------------------------------------------------
 
 
 class Clipboard:
-    def __init__(self, timeout: int = CLIPBOARD_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        timeout: int = CLIPBOARD_TIMEOUT_SECONDS,
+        max_bytes: int | None = None,
+    ) -> None:
         self.timeout = timeout
+        self.max_bytes = max_bytes
 
     def read_text(self, allow_empty_error: bool = True) -> str:
+        max_stdout = MAX_CLIPBOARD_BYTES if self.max_bytes is None else self.max_bytes
         try:
-            proc = subprocess.run(
+            proc = _run_bounded_process(
                 ["wl-paste", "--no-newline"],
-                capture_output=True,
                 timeout=self.timeout,
-                check=False,
+                max_stdout_bytes=max_stdout,
+                max_stderr_bytes=MAX_CLIPBOARD_STDERR_BYTES,
             )
         except FileNotFoundError as exc:
             raise BackendError("wl-paste is not installed") from exc
-        except subprocess.TimeoutExpired as exc:
+        except _ProcessTimeoutError as exc:
             raise BackendError("Clipboard read timed out") from exc
+        except _ProcessOutputLimitError as exc:
+            if exc.stream == "stdout":
+                raise ClipboardTooLargeError("Clipboard content is too large") from exc
+            raise BackendError("Clipboard error output is too large") from exc
 
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace").strip().lower()
@@ -1397,23 +1646,24 @@ class YtDlpClient:
         with self._prepared_base_cmd() as base_cmd:
             cmd = [*base_cmd, "--dump-single-json", "--", url]
             try:
-                proc = subprocess.run(
+                proc = _run_bounded_process(
                     cmd,
-                    capture_output=True,
                     timeout=self.timeout,
-                    check=False,
+                    max_stdout_bytes=MAX_YTDLP_JSON_BYTES,
+                    max_stderr_bytes=MAX_YTDLP_STDERR_BYTES,
                 )
             except FileNotFoundError as exc:
                 raise BackendError("yt-dlp is not installed") from exc
-            except subprocess.TimeoutExpired as exc:
+            except _ProcessTimeoutError as exc:
                 raise BackendError("yt-dlp timed out") from exc
+            except _ProcessOutputLimitError as exc:
+                if exc.stream == "stdout":
+                    raise BackendError("Video metadata response is too large") from exc
+                raise BackendError("yt-dlp error output is too large") from exc
 
         if proc.returncode != 0:
             stderr = proc.stderr.decode("utf-8", errors="replace")
             raise BackendError(format_ytdlp_error(stderr))
-
-        if len(proc.stdout) > MAX_YTDLP_JSON_BYTES:
-            raise BackendError("Video metadata response is too large")
 
         try:
             info = json.loads(proc.stdout.decode("utf-8"))
@@ -1454,11 +1704,13 @@ class YtDlpClient:
         url = canonical_youtube_url(video_id)
         raw_key = track["raw_key"]
         kind = track["kind"]
+        max_sub_bytes = MAX_SUBTITLE_BYTES
         with (
             tempfile.TemporaryDirectory(prefix="omarchy-sub-") as tmpdir,
             self._prepared_base_cmd() as base_cmd,
         ):
             os.chmod(tmpdir, 0o700)
+            tmp_path = Path(tmpdir)
             out_template = os.path.join(tmpdir, "sub")
             cmd = [*base_cmd]
             if kind == "manual":
@@ -1477,28 +1729,45 @@ class YtDlpClient:
                     url,
                 ]
             )
+            fsize_limit = max_sub_bytes + 1
             try:
-                proc = subprocess.run(
+                proc = _run_bounded_process(
                     cmd,
-                    capture_output=True,
                     timeout=self.timeout,
-                    check=False,
+                    max_stdout_bytes=MAX_YTDLP_CLI_STDOUT_BYTES,
+                    max_stderr_bytes=MAX_YTDLP_STDERR_BYTES,
+                    preexec_fn=lambda: _apply_fsize_limit(fsize_limit),
+                    watch_dir=tmp_path,
+                    max_dir_bytes=max_sub_bytes,
+                    max_dir_files=MAX_SUBTITLE_WORKDIR_FILES,
                 )
             except FileNotFoundError as exc:
                 raise BackendError("yt-dlp is not installed") from exc
-            except subprocess.TimeoutExpired as exc:
+            except _ProcessTimeoutError as exc:
                 raise BackendError("Subtitle download timed out") from exc
+            except _ProcessDiskLimitError as exc:
+                raise BackendError("Subtitle data is too large") from exc
+            except _ProcessOutputLimitError as exc:
+                if exc.stream == "stderr":
+                    raise BackendError("yt-dlp error output is too large") from exc
+                raise BackendError("Subtitle download output is too large") from exc
 
             if proc.returncode != 0:
                 stderr = proc.stderr.decode("utf-8", errors="replace")
+                if _is_fsize_error(proc.returncode, stderr):
+                    raise BackendError("Subtitle data is too large")
                 raise BackendError(format_ytdlp_error(stderr))
 
             for preferred_ext in ("json3", "vtt"):
-                matches = sorted(Path(tmpdir).glob(f"*.{preferred_ext}"))
+                matches = [
+                    p
+                    for p in sorted(tmp_path.glob(f"*.{preferred_ext}"))
+                    if not p.is_symlink() and p.is_file()
+                ]
                 if matches:
                     with matches[0].open("rb") as handle:
-                        data = handle.read(MAX_SUBTITLE_BYTES + 1)
-                    if len(data) > MAX_SUBTITLE_BYTES:
+                        data = handle.read(max_sub_bytes + 1)
+                    if len(data) > max_sub_bytes:
                         raise BackendError("Subtitle data is too large")
                     return data, preferred_ext
 
@@ -2021,8 +2290,11 @@ def _perform_fetch_and_store(
 
     copied = False
     if initial_clipboard is not None:
-        current_clipboard = clipboard.read_text(allow_empty_error=True)
-        if current_clipboard == initial_clipboard:
+        try:
+            current_clipboard: str | None = clipboard.read_text(allow_empty_error=True)
+        except ClipboardTooLargeError:
+            current_clipboard = None
+        if current_clipboard is not None and current_clipboard == initial_clipboard:
             clipboard.write_text(markdown)
             copied = True
 
@@ -2132,7 +2404,10 @@ def handle_request(
         limit = validate_limit(request.get("limit"))
         explicit_track_id = validate_track_id(request.get("track"))
 
-        initial_clipboard = clipboard.read_text(allow_empty_error=True)
+        try:
+            initial_clipboard: str | None = clipboard.read_text(allow_empty_error=True)
+        except ClipboardTooLargeError:
+            initial_clipboard = None
         return _perform_fetch_and_store(
             video_id=video_id,
             languages=languages,

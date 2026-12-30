@@ -790,23 +790,24 @@ class TestSubprocessAndCliContract(unittest.TestCase):
     def test_ytdlp_timeout_missing_and_signin_errors(self) -> None:
         client = transcript.YtDlpClient(self.storage, timeout=1)
 
-        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+        with mock.patch.object(transcript, "_run_bounded_process", side_effect=FileNotFoundError):
             with self.assertRaises(transcript.BackendError) as ctx:
                 client.fetch_info(VIDEO_ID)
             self.assertIn("yt-dlp", str(ctx.exception))
 
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=1)):
+        with mock.patch.object(
+            transcript, "_run_bounded_process", side_effect=transcript._ProcessTimeoutError()
+        ):
             with self.assertRaises(transcript.BackendError) as ctx:
                 client.fetch_info(VIDEO_ID)
             self.assertIn("timed out", str(ctx.exception))
 
-        signin_proc = subprocess.CompletedProcess(
-            args=["yt-dlp"],
+        signin_proc = transcript._ProcessResult(
             returncode=1,
             stdout=b"",
             stderr=b"ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot.\n",
         )
-        with mock.patch("subprocess.run", return_value=signin_proc):
+        with mock.patch.object(transcript, "_run_bounded_process", return_value=signin_proc):
             with self.assertRaises(transcript.BackendError) as ctx:
                 client.fetch_info(VIDEO_ID)
             self.assertIn("cookies.txt", str(ctx.exception))

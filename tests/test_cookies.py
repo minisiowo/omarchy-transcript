@@ -305,7 +305,7 @@ class TestCookieSecurity(unittest.TestCase):
                 stderr=b"",
             )
 
-        with mock.patch("subprocess.run", side_effect=fake_run_ok):
+        with mock.patch("transcript._run_bounded_process", side_effect=fake_run_ok):
             info = client.fetch_info(VIDEO_ID)
         self.assertEqual(info["id"], VIDEO_ID)
         self.assertEqual(len(seen_paths), 1)
@@ -320,7 +320,7 @@ class TestCookieSecurity(unittest.TestCase):
             self.assertTrue(passed.is_file())
             return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=b"", stderr=b"ERROR: boom\n")
 
-        with mock.patch("subprocess.run", side_effect=fake_run_fail):
+        with mock.patch("transcript._run_bounded_process", side_effect=fake_run_fail):
             with self.assertRaises(transcript.BackendError):
                 client.fetch_info(VIDEO_ID)
         self.assertFalse(seen_paths[-1].exists())
@@ -331,9 +331,9 @@ class TestCookieSecurity(unittest.TestCase):
             passed = Path(cmd[cmd.index("--cookies") + 1])
             seen_paths.append(passed)
             self.assertTrue(passed.is_file())
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=2)
+            raise transcript._ProcessTimeoutError()
 
-        with mock.patch("subprocess.run", side_effect=fake_run_timeout):
+        with mock.patch("transcript._run_bounded_process", side_effect=fake_run_timeout):
             with self.assertRaises(transcript.BackendError) as ctx:
                 client.fetch_info(VIDEO_ID)
         self.assertIn("timed out", str(ctx.exception))
@@ -356,7 +356,7 @@ class TestCookieSecurity(unittest.TestCase):
             Path(f"{out_prefix}.en.json3").write_text('{"events":[]}', encoding="utf-8")
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
 
-        with mock.patch("subprocess.run", side_effect=fake_run_sub):
+        with mock.patch("transcript._run_bounded_process", side_effect=fake_run_sub):
             data, ext = client._download_subtitle_via_cli(VIDEO_ID, track)
         self.assertEqual(ext, "json3")
         self.assertEqual(data, b'{"events":[]}')
@@ -366,9 +366,9 @@ class TestCookieSecurity(unittest.TestCase):
         def fake_run_sub_timeout(cmd, **_kwargs):
             passed = Path(cmd[cmd.index("--cookies") + 1])
             seen_paths.append(passed)
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=2)
+            raise transcript._ProcessTimeoutError()
 
-        with mock.patch("subprocess.run", side_effect=fake_run_sub_timeout):
+        with mock.patch("transcript._run_bounded_process", side_effect=fake_run_sub_timeout):
             with self.assertRaises(transcript.BackendError):
                 client._download_subtitle_via_cli(VIDEO_ID, track)
         self.assertFalse(seen_paths[-1].exists())
@@ -379,7 +379,7 @@ class TestCookieSecurity(unittest.TestCase):
         self._write_cookies(self.storage.config_dir / "cookies.txt", mode=0o644)
         client = transcript.YtDlpClient(self.storage)
 
-        with mock.patch("subprocess.run", side_effect=AssertionError("yt-dlp must not be invoked")):
+        with mock.patch("transcript._run_bounded_process", side_effect=AssertionError("yt-dlp must not be invoked")):
             with self.assertRaises(transcript.BackendError) as ctx:
                 client.fetch_info(VIDEO_ID)
         self.assertIn("chmod 600", str(ctx.exception))
