@@ -7,6 +7,7 @@ Never touches the live Wayland clipboard, network, or real user XDG directories.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -1098,7 +1099,7 @@ class TestStoredJsonLimits(_IsolatedBinTestCase):
         }
         self.storage.save_result(record, limit=5)
 
-        # Oversized index.json is rejected on read AND never overwritten on save/delete
+        # Oversized index.json is rejected on read/delete without overwriting it
         oversized_index = json.dumps([{"id": record["id"], "title": "X" * 4096}])
         self.storage.index_path.write_text(oversized_index, encoding="utf-8")
         with mock.patch.object(transcript, "MAX_STORED_INDEX_BYTES", 1024):
@@ -1106,15 +1107,24 @@ class TestStoredJsonLimits(_IsolatedBinTestCase):
                 self.storage.list_history(5)
             self.assertIn("too large", str(ctx_list.exception).lower())
 
-            with self.assertRaises(transcript.BackendError) as ctx_save:
-                self.storage.save_result({**record, "id": "1700000000002_dQw4w9WgXcQ_123456"}, limit=5)
-            self.assertIn("too large", str(ctx_save.exception).lower())
-
             with self.assertRaises(transcript.BackendError) as ctx_del:
                 self.storage.delete_entry(record["id"])
             self.assertIn("too large", str(ctx_del.exception).lower())
 
-        self.assertEqual(self.storage.index_path.read_text(encoding="utf-8"), oversized_index)
+            self.assertEqual(self.storage.index_path.read_text(encoding="utf-8"), oversized_index)
+
+            # Saving recovers by backing up the oversized index (0600) and preserving existing entry files
+            saved_id = self.storage.save_result(
+                {**record, "id": "1700000000002_dQw4w9WgXcQ_123456"}, limit=5
+            )
+            self.assertEqual(saved_id, "1700000000002_dQw4w9WgXcQ_123456")
+            self.assertEqual([item["id"] for item in self.storage.list_history(5)], [saved_id])
+
+        backups = list(self.storage.data_dir.glob("index.json.oversized.*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), oversized_index)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertTrue(self.storage._entry_path(record["id"]).is_file())
 
         # Oversized entry JSON and latest JSON are rejected
         entry_path = self.storage._entry_path(record["id"])
@@ -1131,6 +1141,451 @@ class TestStoredJsonLimits(_IsolatedBinTestCase):
             self.assertIn("too large", str(ctx_latest.exception).lower())
 
             self.assertFalse(self.storage._latest_matches_id(record["id"]))
+
+    def test_write_validation_rejects_oversized_vtt_record_without_mutating_files(self) -> None:
+        """A 9 MiB VTT of quotes serializes past MAX_STORED_ENTRY_BYTES and must fail before writing."""
+        seed = {
+            "id": "1700000000001_dQw4w9WgXcQ_aaaaaa",
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": "Existing Valid Entry",
+            "channel": "Channel",
+            "language": "en",
+            "duration": "1:00",
+            "captions": "Manual (original)",
+            "date": "2026-01-01T00:00:00Z",
+            "segments": [{"start_ms": 0, "duration_ms": 1000, "text": "Keep me."}],
+            "markdown": "# Existing Valid Entry\n\n## Transcript\n\nKeep me.\n",
+        }
+        self.storage.save_result(seed, limit=5)
+        orig_latest = self.storage.latest_path.read_bytes()
+        orig_index = self.storage.index_path.read_bytes()
+        orig_entries = sorted(p.name for p in self.storage.entries_dir.iterdir())
+
+        quote_vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n" + (b'"' * (9 * 1024 * 1024)) + b"\n"
+        self.assertLess(len(quote_vtt), transcript.MAX_SUBTITLE_BYTES)
+
+        class QuoteVttClient:
+            def fetch_info(self, video_id: str) -> dict:
+                return {
+                    **_sample_info(),
+                    "subtitles": {
+                        "en": [{"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?lang=en"}]
+                    },
+                }
+
+            def download_subtitle(self, video_id: str, track: dict) -> tuple[bytes, str]:
+                return quote_vtt, "vtt"
+
+        class StubClipboard:
+            def __init__(self) -> None:
+                self.text = CANONICAL_URL
+                self.writes: list[str] = []
+
+            def read_text(self, allow_empty_error: bool = True) -> str:
+                return self.text
+
+            def write_text(self, text: str) -> None:
+                self.writes.append(text)
+
+        cb = StubClipboard()
+        for limit in (5, 0):
+            with self.subTest(limit=limit):
+                with self.assertRaises(transcript.BackendError) as ctx:
+                    transcript.handle_request(
+                        {"action": "fetch", "url": CANONICAL_URL, "limit": limit},
+                        clipboard=cb,
+                        storage=self.storage,
+                        client=QuoteVttClient(),
+                    )
+                self.assertIn("too large", str(ctx.exception).lower())
+                self.assertEqual(cb.writes, [])
+                self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+                self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+                self.assertEqual(sorted(p.name for p in self.storage.entries_dir.iterdir()), orig_entries)
+
+        # Direct save_latest must also reject oversized records before touching latest.json
+        with self.assertRaises(transcript.BackendError) as ctx_latest:
+            self.storage.save_latest({**seed, "markdown": '"' * (17 * 1024 * 1024)})
+        self.assertIn("too large", str(ctx_latest.exception).lower())
+        self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+
+    def test_metadata_bounds_prevent_oversized_index_from_huge_title_and_channel(self) -> None:
+        """A 2 MiB metadata title/channel must be bounded so fetch/history/copy/delete all work."""
+        huge_title = "T" * (2 * 1024 * 1024)
+        huge_channel = "C" * (256 * 1024)
+        huge_track_name = "N" * (64 * 1024)
+
+        class HugeMetadataClient:
+            def fetch_info(self, video_id: str) -> dict:
+                return {
+                    "id": VIDEO_ID,
+                    "title": huge_title,
+                    "channel": huge_channel,
+                    "duration": 90,
+                    "language": "en",
+                    "subtitles": {
+                        "en": [
+                            {
+                                "ext": "json3",
+                                "url": "https://www.youtube.com/api/timedtext?lang=en",
+                                "name": huge_track_name,
+                            }
+                        ]
+                    },
+                    "automatic_captions": {},
+                }
+
+            def download_subtitle(self, video_id: str, track: dict) -> tuple[bytes, str]:
+                return _sample_json3_bytes(), "json3"
+
+        class StubClipboard:
+            def __init__(self) -> None:
+                self.text = CANONICAL_URL
+                self.writes: list[str] = []
+
+            def read_text(self, allow_empty_error: bool = True) -> str:
+                return self.text
+
+            def write_text(self, text: str) -> None:
+                self.text = text
+                self.writes.append(text)
+
+        cb = StubClipboard()
+        client = HugeMetadataClient()
+
+        tracks_res = transcript.handle_request(
+            {"action": "tracks", "url": CANONICAL_URL},
+            clipboard=cb,
+            storage=self.storage,
+            client=client,
+        )
+        self.assertTrue(tracks_res["ok"])
+        self.assertLessEqual(len(tracks_res["tracks"][0]["label"]), 256)
+
+        fetch_res = transcript.handle_request(
+            {"action": "fetch", "url": CANONICAL_URL, "limit": 10},
+            clipboard=cb,
+            storage=self.storage,
+            client=client,
+        )
+        self.assertTrue(fetch_res["ok"])
+        self.assertLess(self.storage.index_path.stat().st_size, 4096)
+        self.assertEqual(len(fetch_res["title"]), transcript.MAX_TITLE_LENGTH)
+        self.assertEqual(len(fetch_res["channel"]), transcript.MAX_CHANNEL_LENGTH)
+
+        hist_res = transcript.handle_request({"action": "history", "limit": 10}, clipboard=cb, storage=self.storage)
+        self.assertTrue(hist_res["ok"])
+        self.assertEqual(len(hist_res["items"]), 1)
+        self.assertEqual(len(hist_res["items"][0]["title"]), transcript.MAX_TITLE_LENGTH)
+        self.assertEqual(len(hist_res["items"][0]["channel"]), transcript.MAX_CHANNEL_LENGTH)
+
+        copy_res = transcript.handle_request(
+            {"action": "copy", "id": fetch_res["id"]}, clipboard=cb, storage=self.storage
+        )
+        self.assertEqual(copy_res, {"ok": True, "copied": True})
+
+        del_res = transcript.handle_request(
+            {"action": "delete", "id": fetch_res["id"]}, clipboard=cb, storage=self.storage
+        )
+        self.assertEqual(del_res, {"ok": True, "latestRemoved": True})
+
+    def test_round_trip_entry_size_exact_boundary(self) -> None:
+        base = {
+            "id": "1700000000010_dQw4w9WgXcQ_abcdef",
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": "Boundary Entry",
+            "channel": "Channel",
+            "language": "en",
+            "duration": "1:00",
+            "captions": "Manual (original)",
+            "date": "2026-01-01T00:00:00Z",
+            "segments": [{"start_ms": 0, "duration_ms": 1000, "text": "ok"}],
+            "markdown": "",
+        }
+        empty_len = len(json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        cap = empty_len + 512
+        exact_record = {**base, "markdown": "M" * 512}
+        over_record = {**base, "id": "1700000000011_dQw4w9WgXcQ_fedcba", "markdown": "M" * 513}
+        self.assertEqual(
+            len(json.dumps(exact_record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            cap,
+        )
+        self.assertEqual(
+            len(json.dumps(over_record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            cap + 1,
+        )
+
+        with mock.patch.object(transcript, "MAX_STORED_ENTRY_BYTES", cap):
+            saved_id = self.storage.save_result(exact_record, limit=5)
+            self.assertEqual(saved_id, exact_record["id"])
+            self.assertEqual(self.storage.load_entry(saved_id)["markdown"], exact_record["markdown"])
+            self.assertEqual(self.storage.load_entry("latest")["markdown"], exact_record["markdown"])
+
+            orig_latest = self.storage.latest_path.read_bytes()
+            orig_index = self.storage.index_path.read_bytes()
+
+            for limit in (5, 0):
+                with self.assertRaises(transcript.BackendError) as ctx:
+                    self.storage.save_result(over_record, limit=limit)
+                self.assertIn("too large", str(ctx.exception).lower())
+            self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+            self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+            self.assertFalse(self.storage._entry_path(over_record["id"]).exists())
+
+            # Deleting the exact-boundary entry also removes latest.json
+            self.assertTrue(self.storage.delete_entry(saved_id))
+            self.assertFalse(self.storage.latest_path.exists())
+
+    def test_round_trip_index_size_exact_boundary_and_oldest_eviction(self) -> None:
+        def make_rec(idx: int, title: str) -> dict:
+            eid = f"1700000000{idx:03d}_{VIDEO_ID}_{idx:06x}"
+            return {
+                "id": eid,
+                "video_id": VIDEO_ID,
+                "url": CANONICAL_URL,
+                "title": title,
+                "channel": "Channel",
+                "language": "en",
+                "duration": "1:00",
+                "captions": "Manual (original)",
+                "date": "2026-01-01T00:00:00Z",
+                "segments": [{"start_ms": 0, "duration_ms": 1000, "text": f"seg {idx}"}],
+                "markdown": f"# {title}\n\n## Transcript\n\nseg {idx}\n",
+            }
+
+        rec1 = make_rec(1, "A" * 100)
+        rec2 = make_rec(2, "B" * 100)
+        rec3 = make_rec(3, "C" * 100)
+        s1 = {
+            "id": rec1["id"],
+            "title": rec1["title"],
+            "channel": rec1["channel"],
+            "language": rec1["language"],
+            "date": rec1["date"],
+            "video_id": rec1["video_id"],
+        }
+        s2 = {
+            "id": rec2["id"],
+            "title": rec2["title"],
+            "channel": rec2["channel"],
+            "language": rec2["language"],
+            "date": rec2["date"],
+            "video_id": rec2["video_id"],
+        }
+        exact_two_len = len(json.dumps([s2, s1], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+        with mock.patch.object(transcript, "MAX_STORED_INDEX_BYTES", exact_two_len):
+            self.storage.save_result(rec1, limit=10)
+            self.storage.save_result(rec2, limit=10)
+            self.assertEqual(self.storage.index_path.stat().st_size, exact_two_len)
+            self.assertEqual(
+                [item["id"] for item in self.storage.list_history(10)],
+                [rec2["id"], rec1["id"]],
+            )
+
+            # Adding rec3 pushes the index past the exact byte cap -> evicts oldest (rec1)
+            self.storage.save_result(rec3, limit=10)
+            self.assertLessEqual(self.storage.index_path.stat().st_size, exact_two_len)
+            self.assertEqual(
+                [item["id"] for item in self.storage.list_history(10)],
+                [rec3["id"], rec2["id"]],
+            )
+            self.assertFalse(self.storage._entry_path(rec1["id"]).exists())
+            self.assertEqual(self.storage.load_entry(rec2["id"])["id"], rec2["id"])
+            self.assertEqual(self.storage.load_entry(rec3["id"])["id"], rec3["id"])
+
+        # When even a single summary exceeds MAX_STORED_INDEX_BYTES, save fails BEFORE mutating anything
+        orig_index = self.storage.index_path.read_bytes()
+        orig_latest = self.storage.latest_path.read_bytes()
+        rec4 = make_rec(4, "D" * 100)
+        with mock.patch.object(transcript, "MAX_STORED_INDEX_BYTES", 64):
+            with self.assertRaises(transcript.BackendError) as ctx:
+                self.storage.save_result(rec4, limit=10)
+            self.assertIn("too large", str(ctx.exception).lower())
+        self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+        self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+        self.assertFalse(self.storage._entry_path(rec4["id"]).exists())
+
+    def test_limits_consistent_with_max_subtitle_bytes_and_max_limit_500(self) -> None:
+        """Normal 10 MiB VTT/json3 and 500 worst-case bounded index entries fit read/write limits."""
+        # 1. 500 entries with max-length 4-byte UTF-8 emoji metadata fit inside MAX_STORED_INDEX_BYTES
+        emoji_title = "\U0001f600" * transcript.MAX_TITLE_LENGTH
+        emoji_channel = "\U0001f3ac" * transcript.MAX_CHANNEL_LENGTH
+        emoji_lang = "\U0001f310" * transcript.MAX_LANGUAGE_LENGTH
+        emoji_date = "2026-12-30T10:00:00Z"
+        summaries = [
+            self.storage._build_summary(
+                {
+                    "video_id": VIDEO_ID,
+                    "title": emoji_title,
+                    "channel": emoji_channel,
+                    "language": emoji_lang,
+                    "date": emoji_date,
+                },
+                f"1700000000{i:03d}_{VIDEO_ID}_{i:06x}",
+            )
+            for i in range(transcript.MAX_LIMIT)
+        ]
+        full_index_bytes = self.storage._serialize_index(summaries)
+        self.assertLess(len(full_index_bytes), transcript.MAX_STORED_INDEX_BYTES)
+        self.storage._save_index(summaries)
+        loaded = self.storage.list_history(transcript.MAX_LIMIT)
+        self.assertEqual(len(loaded), transcript.MAX_LIMIT)
+
+        # 2. Realistic ~10 MiB VTT and json3 subtitles fit inside MAX_STORED_ENTRY_BYTES and round-trip
+        vtt_header = b"WEBVTT\n\n"
+        cue_template = "00:00:00.000 --> 00:00:01.000\nThis is normal spoken caption text number {i:06d}.\n\n"
+        vtt_chunks = [vtt_header]
+        total_vtt = len(vtt_header)
+        cue_idx = 0
+        while True:
+            chunk = cue_template.format(i=cue_idx).encode("utf-8")
+            if total_vtt + len(chunk) > transcript.MAX_SUBTITLE_BYTES:
+                break
+            vtt_chunks.append(chunk)
+            total_vtt += len(chunk)
+            cue_idx += 1
+        large_vtt = b"".join(vtt_chunks)
+        self.assertGreater(len(large_vtt), 9 * 1024 * 1024)
+        self.assertLessEqual(len(large_vtt), transcript.MAX_SUBTITLE_BYTES)
+
+        vtt_segments = transcript.parse_subtitle_segments(large_vtt, "vtt")
+        vtt_markdown = transcript.build_markdown(
+            "Large VTT", "Channel", CANONICAL_URL, "en", "10:00:00", "Manual", vtt_segments
+        )
+        vtt_record = {
+            "id": "1700000099001_dQw4w9WgXcQ_111111",
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": "Large VTT",
+            "channel": "Channel",
+            "language": "en",
+            "duration": "10:00:00",
+            "captions": "Manual",
+            "date": "2026-12-30T10:00:00Z",
+            "segments": vtt_segments,
+            "markdown": vtt_markdown,
+        }
+        vtt_id = self.storage.save_result(vtt_record, limit=transcript.MAX_LIMIT)
+        self.assertEqual(self.storage.load_entry(vtt_id)["id"], vtt_id)
+        self.assertEqual(self.storage.load_entry("latest")["id"], vtt_id)
+        self.assertTrue(self.storage.delete_entry(vtt_id))
+
+        # 3. Realistic ~10 MiB json3 subtitle also fits inside MAX_STORED_ENTRY_BYTES and round-trips
+        event_template = (
+            '{{"tStartMs":{ms},"dDurationMs":1000,"segs":[{{"utf8":"Normal json3 caption {i:06d}."}}]}}'
+        )
+        json3_parts = ['{"events":[']
+        total_j3 = len(json3_parts[0]) + 2
+        ev_idx = 0
+        while True:
+            piece = ("," if ev_idx > 0 else "") + event_template.format(ms=ev_idx * 1000, i=ev_idx)
+            if total_j3 + len(piece) > transcript.MAX_SUBTITLE_BYTES:
+                break
+            json3_parts.append(piece)
+            total_j3 += len(piece)
+            ev_idx += 1
+        json3_parts.append("]}")
+        large_json3 = "".join(json3_parts).encode("utf-8")
+        self.assertGreater(len(large_json3), 9 * 1024 * 1024)
+        self.assertLessEqual(len(large_json3), transcript.MAX_SUBTITLE_BYTES)
+
+        j3_segments = transcript.parse_subtitle_segments(large_json3, "json3")
+        j3_markdown = transcript.build_markdown(
+            "Large JSON3", "Channel", CANONICAL_URL, "en", "10:00:00", "Manual", j3_segments
+        )
+        j3_record = {
+            "id": "1700000099002_dQw4w9WgXcQ_222222",
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": "Large JSON3",
+            "channel": "Channel",
+            "language": "en",
+            "duration": "10:00:00",
+            "captions": "Manual",
+            "date": "2026-12-30T10:00:00Z",
+            "segments": j3_segments,
+            "markdown": j3_markdown,
+        }
+        j3_id = self.storage.save_result(j3_record, limit=transcript.MAX_LIMIT)
+        self.assertEqual(self.storage.load_entry(j3_id)["id"], j3_id)
+        self.assertEqual(self.storage.load_entry("latest")["id"], j3_id)
+        self.assertTrue(self.storage.delete_entry(j3_id))
+
+    def test_already_oversized_index_and_latest_do_not_brick_clear_or_fetch(self) -> None:
+        seed = {
+            "id": "1700000000020_dQw4w9WgXcQ_abcdef",
+            "video_id": VIDEO_ID,
+            "url": CANONICAL_URL,
+            "title": "Seed",
+            "channel": "Channel",
+            "language": "en",
+            "duration": "1:00",
+            "captions": "Manual (original)",
+            "date": "2026-01-01T00:00:00Z",
+            "segments": [{"start_ms": 0, "duration_ms": 1000, "text": "Hello."}],
+            "markdown": "# Seed\n\n## Transcript\n\nHello.\n",
+        }
+        self.storage.save_result(seed, limit=5)
+
+        oversized_index = json.dumps([{"id": seed["id"], "title": "X" * 4096}])
+        oversized_latest = json.dumps({**seed, "markdown": "M" * 4096})
+
+        with (
+            mock.patch.object(transcript, "MAX_STORED_INDEX_BYTES", 1024),
+            mock.patch.object(transcript, "MAX_STORED_ENTRY_BYTES", 1024),
+        ):
+            # Path A: clear succeeds on already-oversized index.json and latest.json
+            self.storage.index_path.write_text(oversized_index, encoding="utf-8")
+            self.storage.latest_path.write_text(oversized_latest, encoding="utf-8")
+            self.storage.clear_history()
+            self.assertEqual(self.storage.list_history(5), [])
+            self.assertFalse(self.storage.latest_path.exists())
+            self.assertFalse(self.storage._entry_path(seed["id"]).exists())
+
+            # Path B: fetch/save_result recovers from already-oversized index.json and latest.json
+            self.storage.save_result(seed, limit=5)
+            self.storage.index_path.write_text(oversized_index, encoding="utf-8")
+            self.storage.latest_path.write_text(oversized_latest, encoding="utf-8")
+
+            # Normal recovery succeeds, backs up oversized index (0600), and replaces oversized latest.json
+            new_rec = {**seed, "id": "1700000000023_dQw4w9WgXcQ_333333", "title": "Recovered"}
+            saved_id = self.storage.save_result(new_rec, limit=5)
+            self.assertEqual(saved_id, new_rec["id"])
+            self.assertEqual([item["id"] for item in self.storage.list_history(5)], [new_rec["id"]])
+            self.assertEqual(self.storage.load_entry("latest")["id"], new_rec["id"])
+            self.assertEqual(self.storage.load_entry(new_rec["id"])["id"], new_rec["id"])
+            self.assertTrue(self.storage._entry_path(seed["id"]).is_file())
+            backups = list(self.storage.data_dir.glob("index.json.oversized.*.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), oversized_index)
+            self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+
+            # Re-seed oversized files to verify failure paths leave existing files untouched
+            self.storage.index_path.write_text(oversized_index, encoding="utf-8")
+            self.storage.latest_path.write_text(oversized_latest, encoding="utf-8")
+
+            # If oversized backup fails, existing index.json and latest.json stay untouched
+            with mock.patch.object(
+                self.storage, "_backup_oversized_index", side_effect=transcript.BackendError("backup failed")
+            ):
+                with self.assertRaises(transcript.BackendError):
+                    self.storage.save_result({**seed, "id": "1700000000021_dQw4w9WgXcQ_111111"}, limit=5)
+            self.assertEqual(self.storage.index_path.read_text(encoding="utf-8"), oversized_index)
+            self.assertEqual(self.storage.latest_path.read_text(encoding="utf-8"), oversized_latest)
+
+            # Fallback rename path (when os.link raises EXDEV) rolls back cleanly if _save_index fails
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device")),
+                mock.patch.object(self.storage, "_save_index", side_effect=OSError(errno.ENOSPC, "full")),
+            ):
+                with self.assertRaises(transcript.BackendError):
+                    self.storage.save_result({**seed, "id": "1700000000022_dQw4w9WgXcQ_222222"}, limit=5)
+            self.assertEqual(self.storage.index_path.read_text(encoding="utf-8"), oversized_index)
+            self.assertEqual(self.storage.latest_path.read_text(encoding="utf-8"), oversized_latest)
+            self.assertFalse(self.storage._entry_path("1700000000022_dQw4w9WgXcQ_222222").exists())
 
 
 if __name__ == "__main__":

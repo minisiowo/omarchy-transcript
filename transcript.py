@@ -55,6 +55,7 @@ VTT_TIMING_RE = re.compile(
     r"(?:(?P<eh>\d{1,2}):)?(?P<em>\d{2}):(?P<es>\d{2})\.(?P<ems>\d{3})"
 )
 VTT_TAG_RE = re.compile(r"<[^>]+>")
+_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
 
 DEFAULT_LANGUAGES = "original,en,pl"
 DEFAULT_LIMIT = 20
@@ -62,6 +63,13 @@ MAX_LIMIT = 500
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_URL_LENGTH = 2048
 MAX_PATH_LENGTH = 4096
+MAX_TITLE_LENGTH = 300
+MAX_CHANNEL_LENGTH = 200
+MAX_LANGUAGE_LENGTH = 64
+MAX_DURATION_LENGTH = 32
+MAX_CAPTIONS_LENGTH = 64
+MAX_DATE_LENGTH = 64
+MAX_TRACK_NAME_LENGTH = 128
 MAX_CLIPBOARD_BYTES = 1 * 1024 * 1024
 MAX_CLIPBOARD_STDERR_BYTES = 64 * 1024
 MAX_YTDLP_JSON_BYTES = 20 * 1024 * 1024
@@ -123,6 +131,10 @@ class BackendError(Exception):
 
 class ClipboardTooLargeError(BackendError):
     """Raised when clipboard content exceeds MAX_CLIPBOARD_BYTES."""
+
+
+class StoredFileTooLargeError(BackendError):
+    """Raised when a stored JSON file exceeds its read size bound."""
 
 
 # ---------------------------------------------------------------------------
@@ -292,11 +304,16 @@ def validate_export_path(raw: Any) -> Path:
     return path
 
 
-def sanitize_single_line(text: Any, fallback: str = "") -> str:
+def sanitize_single_line(
+    text: Any,
+    fallback: str = "",
+    max_length: int | None = None,
+) -> str:
     if not isinstance(text, str):
         return fallback
-    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _CONTROL_OR_WHITESPACE_RE.sub(" ", text).strip()
+    if max_length is not None and max_length >= 0 and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip()
     return cleaned or fallback
 
 
@@ -801,7 +818,7 @@ def _read_bounded_file_bytes(
         if not stat.S_ISREG(st.st_mode):
             raise BackendError(f"{label} is not a regular file")
         if st.st_size > max_bytes:
-            raise BackendError(f"{label} is too large")
+            raise StoredFileTooLargeError(f"{label} is too large")
         chunks: list[bytes] = []
         total = 0
         limit = max_bytes + 1
@@ -812,7 +829,7 @@ def _read_bounded_file_bytes(
             chunks.append(chunk)
             total += len(chunk)
         if total > max_bytes:
-            raise BackendError(f"{label} is too large")
+            raise StoredFileTooLargeError(f"{label} is too large")
         return b"".join(chunks)
     except BackendError:
         raise
@@ -1047,9 +1064,12 @@ class Storage:
         if not isinstance(raw, list):
             return [], raw_bytes
         items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         for item in raw:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and ENTRY_ID_RE.match(item["id"]):
-                if item["id"] != "latest":
+                item_id = item["id"]
+                if item_id != "latest" and item_id not in seen_ids:
+                    seen_ids.add(item_id)
                     items.append(item)
         return items, None
 
@@ -1063,13 +1083,85 @@ class Storage:
         except OSError as exc:
             raise BackendError("Failed to back up corrupted history index") from exc
 
+    def _backup_oversized_index(self) -> tuple[Path, bool]:
+        """Back up an already-oversized index.json without reading it into memory.
+
+        Returns (backup_path, moved), where moved=False means os.link left
+        index.json intact until replaced, and moved=True means index.json was
+        renamed to backup_path as a fallback when hardlinks are unavailable.
+        """
+        try:
+            _ensure_private_dir(self.data_dir)
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = self.data_dir / f"index.json.oversized.{ts}_{secrets.token_hex(3)}.bak"
+            try:
+                os.link(self.index_path, backup_path)
+                moved = False
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EXDEV,
+                    errno.EPERM,
+                    errno.EOPNOTSUPP,
+                    errno.ENOSYS,
+                    errno.EMLINK,
+                ):
+                    raise
+                os.replace(self.index_path, backup_path)
+                moved = True
+            try:
+                os.chmod(backup_path, 0o600)
+            except OSError:
+                pass
+            return backup_path, moved
+        except OSError as exc:
+            raise BackendError("Failed to back up oversized history index") from exc
+
+    def _rollback_oversized_backup(self, backup_path: Path | None, moved: bool) -> None:
+        if backup_path is None:
+            return
+        try:
+            if moved:
+                os.replace(backup_path, self.index_path)
+            else:
+                backup_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _serialize_entry(record: dict[str, Any], label: str = "Transcript entry") -> bytes:
+        payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > MAX_STORED_ENTRY_BYTES:
+            raise StoredFileTooLargeError(f"{label} is too large")
+        return payload
+
+    @staticmethod
+    def _serialize_index(items: list[dict[str, Any]]) -> bytes:
+        payload = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > MAX_STORED_INDEX_BYTES:
+            raise StoredFileTooLargeError("History index is too large")
+        return payload
+
+    @staticmethod
+    def _build_summary(record: dict[str, Any], entry_id: str) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "id": entry_id,
+            "title": sanitize_single_line(record.get("title"), "", max_length=MAX_TITLE_LENGTH),
+            "channel": sanitize_single_line(record.get("channel"), "", max_length=MAX_CHANNEL_LENGTH),
+            "language": sanitize_single_line(record.get("language"), "", max_length=MAX_LANGUAGE_LENGTH),
+            "date": sanitize_single_line(record.get("date"), "", max_length=MAX_DATE_LENGTH),
+        }
+        video_id = record.get("video_id")
+        if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
+            summary["video_id"] = video_id
+        return summary
+
     def _load_index(self) -> list[dict[str, Any]]:
         items, _ = self._load_index_state()
         return items
 
     def _save_index(self, items: list[dict[str, Any]]) -> None:
+        payload = self._serialize_index(items)
         _ensure_private_dir(self.data_dir)
-        payload = json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         _atomic_write_bytes(self.index_path, payload, mode=0o600)
 
     def _entry_path(self, entry_id: str) -> Path:
@@ -1152,64 +1244,146 @@ class Storage:
                 pass
 
     def _save_latest_unlocked(self, record: dict[str, Any]) -> None:
+        payload = self._serialize_entry(record, label="Transcript entry")
         _ensure_private_dir(self.runtime_dir)
-        payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         _atomic_write_bytes(self.latest_path, payload, mode=0o600)
 
     def save_latest(self, record: dict[str, Any]) -> None:
+        self._serialize_entry(record, label="Transcript entry")
         with self._history_lock():
             self._save_latest_unlocked(record)
 
     def save_result(self, record: dict[str, Any], limit: int) -> str:
         """Save latest result to private runtime file, and to history if limit > 0."""
+        # Validate candidate record size before touching any files or locks.
+        entry_payload = self._serialize_entry(record, label="Transcript entry")
+        if limit > 0:
+            entry_id = validate_entry_id(record.get("id"))
+            if entry_id == "latest":
+                raise BackendError("Invalid entry id")
+            summary = self._build_summary(record, entry_id)
+        else:
+            entry_id = "latest"
+            summary = {}
+
         with self._history_lock():
-            self._save_latest_unlocked(record)
             if limit <= 0:
+                try:
+                    self._save_latest_unlocked(record)
+                except OSError as exc:
+                    raise BackendError("Failed to save latest transcript") from exc
                 return "latest"
 
-            _ensure_private_dir(self.data_dir)
-            _ensure_private_dir(self.entries_dir)
+            try:
+                _ensure_private_dir(self.data_dir)
+                _ensure_private_dir(self.entries_dir)
+            except OSError as exc:
+                raise BackendError("Failed to prepare history storage directory") from exc
 
-            # Read existing index first so an unreadable/oversized index fails
-            # before mutating history files or overwriting index.json.
-            existing_index, corrupt_raw = self._load_index_state()
+            # Read existing index first so an unreadable index fails before
+            # mutating any files. An already-oversized index from before is
+            # recovered by backing it up without reading it into memory.
+            corrupt_raw: bytes | None = None
+            oversized_index = False
+            try:
+                existing_index, corrupt_raw = self._load_index_state()
+            except StoredFileTooLargeError:
+                existing_index = []
+                oversized_index = True
+
+            # Deduplicate before eviction so duplicate IDs can never cause a
+            # still-referenced entry file to be unlinked.
+            deduped: list[dict[str, Any]] = []
+            seen_ids: set[str] = {entry_id}
+            for item in existing_index:
+                item_id = item.get("id")
+                if (
+                    not isinstance(item_id, str)
+                    or item_id == "latest"
+                    or not ENTRY_ID_RE.match(item_id)
+                    or item_id in seen_ids
+                ):
+                    continue
+                seen_ids.add(item_id)
+                deduped.append(item)
+
+            candidate = [summary, *deduped]
+            evicted = candidate[limit:]
+            index = candidate[:limit]
+
+            # Validate that at least the new entry fits the index byte limit,
+            # and evict oldest entries if a near-limit index plus one entry
+            # exceeds MAX_STORED_INDEX_BYTES.
+            self._serialize_index([index[0]])
+            total_bytes = 2
+            keep_count = 0
+            for idx, item in enumerate(index):
+                item_size = len(
+                    json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                added = item_size if idx == 0 else item_size + 1
+                if total_bytes + added > MAX_STORED_INDEX_BYTES:
+                    break
+                total_bytes += added
+                keep_count = idx + 1
+            if keep_count < len(index):
+                evicted.extend(index[keep_count:])
+                index = index[:keep_count]
+            self._serialize_index(index)
+
+            entry_path = self._entry_path(entry_id)
+            try:
+                entry_path.lstat()
+                existed_on_disk = True
+            except FileNotFoundError:
+                existed_on_disk = False
+            except OSError as exc:
+                raise BackendError("Failed to inspect transcript entry") from exc
+
             if corrupt_raw is not None:
                 self._backup_corrupt_index(corrupt_raw)
 
-            entry_id = record["id"]
-            entry_path = self._entry_path(entry_id)
-            existed_on_disk = os.path.lexists(entry_path)
-            entry_payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            _atomic_write_bytes(entry_path, entry_payload, mode=0o600)
+            oversized_backup_path: Path | None = None
+            oversized_backup_moved = False
+            if oversized_index:
+                oversized_backup_path, oversized_backup_moved = self._backup_oversized_index()
 
-            summary = {
-                "id": entry_id,
-                "title": record["title"],
-                "channel": record["channel"],
-                "language": record["language"],
-                "date": record["date"],
-            }
-            video_id = record.get("video_id")
-            if isinstance(video_id, str) and VIDEO_ID_RE.fullmatch(video_id):
-                summary["video_id"] = video_id
-            index = [item for item in existing_index if item.get("id") != entry_id]
-            index.insert(0, summary)
+            try:
+                _atomic_write_bytes(entry_path, entry_payload, mode=0o600)
+            except OSError as exc:
+                self._rollback_oversized_backup(oversized_backup_path, oversized_backup_moved)
+                raise BackendError("Failed to write transcript entry") from exc
 
-            evicted = index[limit:]
-            index = index[:limit]
             try:
                 self._save_index(index)
-            except OSError as exc:
+            except (OSError, BackendError) as exc:
                 if not existed_on_disk:
                     try:
                         entry_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+                self._rollback_oversized_backup(oversized_backup_path, oversized_backup_moved)
+                if isinstance(exc, BackendError):
+                    raise
                 raise BackendError("Failed to update history index") from exc
 
+            try:
+                self._save_latest_unlocked(record)
+            except OSError as exc:
+                raise BackendError("Failed to save latest transcript") from exc
+
+            kept_ids = {item["id"] for item in index}
+            unlinked_ids: set[str] = set()
             for old in evicted:
                 old_id = old.get("id")
-                if isinstance(old_id, str) and old_id != "latest" and ENTRY_ID_RE.match(old_id):
+                if (
+                    isinstance(old_id, str)
+                    and old_id != "latest"
+                    and ENTRY_ID_RE.match(old_id)
+                    and old_id not in kept_ids
+                    and old_id not in unlinked_ids
+                ):
+                    unlinked_ids.add(old_id)
                     try:
                         self._entry_path(old_id).unlink(missing_ok=True)
                     except OSError:
@@ -1226,10 +1400,10 @@ class Storage:
         for item in items:
             entry = {
                 "id": str(item.get("id", "")),
-                "title": str(item.get("title", "")),
-                "channel": str(item.get("channel", "")),
-                "language": str(item.get("language", "")),
-                "date": str(item.get("date", "")),
+                "title": sanitize_single_line(item.get("title"), "", max_length=MAX_TITLE_LENGTH),
+                "channel": sanitize_single_line(item.get("channel"), "", max_length=MAX_CHANNEL_LENGTH),
+                "language": sanitize_single_line(item.get("language"), "", max_length=MAX_LANGUAGE_LENGTH),
+                "date": sanitize_single_line(item.get("date"), "", max_length=MAX_DATE_LENGTH),
             }
             video_id = resolve_history_video_id(item)
             if video_id:
@@ -1259,8 +1433,10 @@ class Storage:
     def _is_owned_entry_file(path: Path) -> bool:
         try:
             st = path.lstat()
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError as exc:
+            raise BackendError("Failed to inspect history entry") from exc
         if not stat.S_ISREG(st.st_mode):
             return False
         return (
@@ -1314,7 +1490,15 @@ class Storage:
             index, corrupt_raw = self._load_index_state()
             new_index = [item for item in index if item.get("id") != entry_id]
             entry_path = self._entry_path(entry_id)
-            existed = len(new_index) != len(index) or os.path.lexists(entry_path)
+            try:
+                entry_path.lstat()
+                entry_exists_on_disk = True
+            except FileNotFoundError:
+                entry_exists_on_disk = False
+            except OSError as exc:
+                raise BackendError("Failed to inspect transcript entry") from exc
+
+            existed = len(new_index) != len(index) or entry_exists_on_disk
             if not existed:
                 raise BackendError("Transcript entry not found")
 
@@ -1329,7 +1513,7 @@ class Storage:
                 except OSError as exc:
                     raise BackendError("Failed to update history index") from exc
 
-            if os.path.lexists(entry_path):
+            if entry_exists_on_disk:
                 self._unlink_file(entry_path, "transcript entry")
 
             latest_removed = False
@@ -1341,7 +1525,14 @@ class Storage:
     def clear_history(self) -> None:
         with self._history_lock():
             owned_children: list[Path] = []
-            if self.entries_dir.is_dir():
+            try:
+                dir_st = self.entries_dir.lstat()
+            except FileNotFoundError:
+                dir_st = None
+            except OSError as exc:
+                raise BackendError("Failed to inspect history directory") from exc
+
+            if dir_st is not None and stat.S_ISDIR(dir_st.st_mode):
                 try:
                     children = list(self.entries_dir.iterdir())
                 except OSError as exc:
@@ -1442,8 +1633,8 @@ def extract_tracks(info: dict[str, Any]) -> list[dict[str, Any]]:
             fmt = _pick_format(formats)
             if not fmt:
                 continue
-            lang = raw_key.strip()
-            name = sanitize_single_line(fmt.get("name"), "")
+            lang = sanitize_single_line(raw_key, "", max_length=MAX_LANGUAGE_LENGTH)
+            name = sanitize_single_line(fmt.get("name"), "", max_length=MAX_TRACK_NAME_LENGTH)
             is_orig = bool(original_language and _lang_matches_original(lang, original_language))
             tracks.append(
                 {
@@ -1474,8 +1665,8 @@ def extract_tracks(info: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
 
             is_orig_key = raw_key.endswith("-orig")
-            lang = raw_key[: -len("-orig")] if is_orig_key else raw_key
-            lang = lang.strip()
+            raw_lang = raw_key[: -len("-orig")] if is_orig_key else raw_key
+            lang = sanitize_single_line(raw_lang, "", max_length=MAX_LANGUAGE_LENGTH)
             has_tlang = _format_is_translation(formats)
 
             if has_tlang:
@@ -1499,7 +1690,7 @@ def extract_tracks(info: dict[str, Any]) -> list[dict[str, Any]]:
                 kind = "auto"
                 is_orig = False
 
-            name = sanitize_single_line(fmt.get("name"), "")
+            name = sanitize_single_line(fmt.get("name"), "", max_length=MAX_TRACK_NAME_LENGTH)
             tracks.append(
                 {
                     "id": f"{kind}:{raw_key}",
@@ -1767,12 +1958,12 @@ def build_markdown(
     captions: str,
     segments: list[dict[str, Any]],
 ) -> str:
-    safe_title = sanitize_single_line(title, "Untitled")
-    safe_channel = sanitize_single_line(channel, "Unknown")
-    safe_source = sanitize_single_line(source_url, "")
-    safe_language = sanitize_single_line(language, "Unknown")
-    safe_duration = sanitize_single_line(duration, "Unknown")
-    safe_captions = sanitize_single_line(captions, "Unknown")
+    safe_title = sanitize_single_line(title, "Untitled", max_length=MAX_TITLE_LENGTH)
+    safe_channel = sanitize_single_line(channel, "Unknown", max_length=MAX_CHANNEL_LENGTH)
+    safe_source = sanitize_single_line(source_url, "", max_length=MAX_URL_LENGTH)
+    safe_language = sanitize_single_line(language, "Unknown", max_length=MAX_LANGUAGE_LENGTH)
+    safe_duration = sanitize_single_line(duration, "Unknown", max_length=MAX_DURATION_LENGTH)
+    safe_captions = sanitize_single_line(captions, "Unknown", max_length=MAX_CAPTIONS_LENGTH)
     body = re.sub(r"\s+", " ", " ".join(seg["text"] for seg in segments)).strip()
     if not body:
         raise BackendError("Transcript is empty")
@@ -2536,12 +2727,18 @@ def _perform_fetch_and_store(
     if not segments:
         raise BackendError("Transcript is empty")
 
-    title = sanitize_single_line(info.get("title"), "Untitled")
-    channel = sanitize_single_line(info.get("channel") or info.get("uploader"), "Unknown")
+    title = sanitize_single_line(info.get("title"), "Untitled", max_length=MAX_TITLE_LENGTH)
+    channel = sanitize_single_line(
+        info.get("channel") or info.get("uploader"), "Unknown", max_length=MAX_CHANNEL_LENGTH
+    )
     source_url = canonical_youtube_url(video_id)
-    duration = format_duration(info.get("duration"))
-    captions = format_captions_type(selected)
-    language = sanitize_single_line(selected["lang"], "Unknown")
+    duration = sanitize_single_line(
+        format_duration(info.get("duration")), "Unknown", max_length=MAX_DURATION_LENGTH
+    )
+    captions = sanitize_single_line(
+        format_captions_type(selected), "Unknown", max_length=MAX_CAPTIONS_LENGTH
+    )
+    language = sanitize_single_line(selected["lang"], "Unknown", max_length=MAX_LANGUAGE_LENGTH)
     date_str = _current_date_iso()
 
     markdown = build_markdown(
@@ -2600,7 +2797,7 @@ def _read_latest_status(storage: Storage) -> tuple[bool, str]:
         return False, ""
     if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
         return False, ""
-    return True, sanitize_single_line(data.get("title"), "")
+    return True, sanitize_single_line(data.get("title"), "", max_length=MAX_TITLE_LENGTH)
 
 
 def handle_request(

@@ -797,6 +797,103 @@ class TestStorageConsistencyAndRecovery(unittest.TestCase):
             self.assertEqual(len(created), 1)
             self.assertEqual(created[0].read_bytes(), bad_bytes)
 
+    def test_duplicate_ids_in_index_deduplicated_before_eviction_and_never_unlinked(self) -> None:
+        rec_a = _make_record("dup_entry_A", title="Entry A")
+        rec_b = _make_record("dup_entry_B", title="Entry B")
+        rec_c = _make_record("dup_entry_C", title="Entry C")
+        self.storage.save_result(rec_a, limit=5)
+        self.assertTrue(self.storage._entry_path("dup_entry_A").is_file())
+
+        # Corrupt index with duplicate IDs [A, A], then save B with limit 2:
+        # must keep [B, A] and MUST NOT unlink A.json.
+        summary_a = {
+            "id": "dup_entry_A",
+            "title": "Entry A",
+            "channel": "Test Channel",
+            "language": "en",
+            "date": "2026-01-01T00:00:00Z",
+            "video_id": VIDEO_ID,
+        }
+        self.storage.index_path.write_text(json.dumps([summary_a, summary_a]), encoding="utf-8")
+
+        self.storage.save_result(rec_b, limit=2)
+        self.assertEqual(
+            [item["id"] for item in self.storage.list_history(10)],
+            ["dup_entry_B", "dup_entry_A"],
+        )
+        self.assertTrue(self.storage._entry_path("dup_entry_A").is_file())
+        self.assertEqual(self.storage.load_entry("dup_entry_A")["id"], "dup_entry_A")
+        self.assertTrue(self.storage._entry_path("dup_entry_B").is_file())
+
+        # Duplicate interleaved [A, B, A] followed by saving C with limit 2:
+        # keeps [C, A], keeps A.json intact, and unlinks evicted B.json.
+        summary_b = {
+            "id": "dup_entry_B",
+            "title": "Entry B",
+            "channel": "Test Channel",
+            "language": "en",
+            "date": "2026-01-01T00:00:00Z",
+            "video_id": VIDEO_ID,
+        }
+        self.storage.index_path.write_text(
+            json.dumps([summary_a, summary_b, summary_a]), encoding="utf-8"
+        )
+        self.storage.save_result(rec_c, limit=2)
+        self.assertEqual(
+            [item["id"] for item in self.storage.list_history(10)],
+            ["dup_entry_C", "dup_entry_A"],
+        )
+        self.assertTrue(self.storage._entry_path("dup_entry_A").is_file())
+        self.assertEqual(self.storage.load_entry("dup_entry_A")["id"], "dup_entry_A")
+        self.assertFalse(self.storage._entry_path("dup_entry_B").exists())
+
+        # Defense-in-depth: even if _load_index_state yields duplicates directly, save_result
+        # deduplicates before eviction and never unlinks a still-referenced entry.
+        with mock.patch.object(
+            self.storage, "_load_index_state", return_value=([summary_a, summary_a], None)
+        ):
+            self.storage.save_result(rec_b, limit=2)
+        self.assertEqual(
+            [item["id"] for item in self.storage.list_history(10)],
+            ["dup_entry_B", "dup_entry_A"],
+        )
+        self.assertTrue(self.storage._entry_path("dup_entry_A").is_file())
+
+    def test_clear_and_delete_propagate_entries_dir_inspection_errors(self) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("DAC permission test requires non-root user")
+
+        self.storage.save_result(_make_record("perm_1"), limit=5)
+        self.storage.save_result(_make_record("perm_2"), limit=5)
+        orig_index = self.storage.index_path.read_bytes()
+        orig_latest = self.storage.latest_path.read_bytes()
+
+        os.chmod(self.storage.entries_dir, 0o400)
+        try:
+            with self.assertRaises(transcript.BackendError) as ctx_clear:
+                self.storage.clear_history()
+            self.assertIn("inspect", str(ctx_clear.exception).lower())
+            # Index and latest must not have been cleared when entry inspection failed
+            self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+            self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+
+            with self.assertRaises(transcript.BackendError) as ctx_delete:
+                self.storage.delete_entry("perm_1")
+            self.assertIn("inspect", str(ctx_delete.exception).lower())
+            self.assertEqual(self.storage.index_path.read_bytes(), orig_index)
+            self.assertEqual(self.storage.latest_path.read_bytes(), orig_latest)
+        finally:
+            os.chmod(self.storage.entries_dir, 0o700)
+
+        # Files must still be present on disk until permissions are restored, after which clear works
+        self.assertTrue(self.storage._entry_path("perm_1").is_file())
+        self.assertTrue(self.storage._entry_path("perm_2").is_file())
+        self.storage.clear_history()
+        self.assertEqual(self.storage.list_history(5), [])
+        self.assertFalse(self.storage._entry_path("perm_1").exists())
+        self.assertFalse(self.storage._entry_path("perm_2").exists())
+        self.assertFalse(self.storage.latest_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
