@@ -194,3 +194,159 @@ function scriptPathFromUrl(resolvedUrl) {
   }
   return url
 }
+
+function isHistoryMutationAction(action) {
+  return action === "delete" || action === "clear"
+}
+
+function hasPendingHistoryMutation(auxCurrent, auxQueue) {
+  if (auxCurrent && auxCurrent.req && isHistoryMutationAction(auxCurrent.req.action)) {
+    return true
+  }
+  if (!Array.isArray(auxQueue)) return false
+  for (var i = 0; i < auxQueue.length; i++) {
+    var item = auxQueue[i]
+    if (item && item.req && isHistoryMutationAction(item.req.action)) {
+      return true
+    }
+  }
+  return false
+}
+
+function shouldSkipQueuedHistory(entry, currentRevision, historyLimit) {
+  if (!entry || !entry.req || entry.req.action !== "history") return false
+  if (entry.historyRevision !== currentRevision) return true
+  if (historyLimit <= 0 && entry.reconcileLatest !== true) return true
+  return false
+}
+
+function shouldRefreshAfterAuxOutcome(action, ok, timedOut, pendingReconcile) {
+  if (action === "delete") {
+    if (timedOut === true || ok !== true) {
+      return { refresh: true, reconcileLatest: true }
+    }
+    return { refresh: true, reconcileLatest: pendingReconcile === true }
+  }
+  if (action === "clear") {
+    if (timedOut === true || ok !== true) {
+      return { refresh: true, reconcileLatest: true }
+    }
+    return { refresh: false, reconcileLatest: false }
+  }
+  return { refresh: false, reconcileLatest: false }
+}
+
+function planJobCompletion(res, historyLimit, hadOverlappingMutation) {
+  var safeTitle = res && res.title ? safePlainText(res.title, 180) : ""
+  var copied = !(res && res.copied === false)
+  var overlap = hadOverlappingMutation === true
+
+  if (overlap) {
+    if (copied) {
+      return {
+        latestAvailable: false,
+        latestTitle: "",
+        notifyTitle: safeTitle,
+        statusKind: "success",
+        notifyKind: "copied",
+        startSuccessTimer: true,
+        refreshHistory: true,
+        reconcileLatest: true,
+        deferManualCopy: false
+      }
+    }
+    return {
+      latestAvailable: false,
+      latestTitle: "",
+      notifyTitle: safeTitle,
+      statusKind: "idle",
+      notifyKind: "",
+      startSuccessTimer: false,
+      refreshHistory: true,
+      reconcileLatest: true,
+      deferManualCopy: true
+    }
+  }
+
+  if (!copied) {
+    return {
+      latestAvailable: true,
+      latestTitle: safeTitle,
+      notifyTitle: safeTitle,
+      statusKind: "manualCopy",
+      notifyKind: "manualCopy",
+      startSuccessTimer: false,
+      refreshHistory: historyLimit > 0,
+      reconcileLatest: false,
+      deferManualCopy: false
+    }
+  }
+
+  return {
+    latestAvailable: true,
+    latestTitle: safeTitle,
+    notifyTitle: safeTitle,
+    statusKind: "success",
+    notifyKind: "copied",
+    startSuccessTimer: true,
+    refreshHistory: historyLimit > 0,
+    reconcileLatest: false,
+    deferManualCopy: false
+  }
+}
+
+function reconcileHistoryResponse(state, current, res) {
+  var isCurrent = !!(current && state && current.historyRevision === state.historyRevision)
+  if (!res || res.ok !== true || !isCurrent) {
+    return {
+      apply: false,
+      clearPendingManualCopy: !!(state && state.pendingManualCopy === true && isCurrent)
+    }
+  }
+
+  var items = state.historyLimit > 0 ? sanitizeHistoryItems(res.items) : []
+  var hasLatestField = typeof res.latestAvailable === "boolean"
+  var pendingManualCopy = state.pendingManualCopy === true
+
+  if (!hasLatestField) {
+    return {
+      apply: true,
+      items: items,
+      latestAvailable: state.latestAvailable === true,
+      latestTitle: String(state.latestTitle || ""),
+      statusKind: String(state.statusKind || "idle"),
+      latestCleared: false,
+      notifyManualCopy: false,
+      clearPendingManualCopy: pendingManualCopy
+    }
+  }
+
+  if (res.latestAvailable === false) {
+    var wasAvailableOrManual = state.latestAvailable === true
+      || String(state.latestTitle || "") !== ""
+      || state.statusKind === "manualCopy"
+    return {
+      apply: true,
+      items: items,
+      latestAvailable: false,
+      latestTitle: "",
+      statusKind: state.statusKind === "manualCopy" ? "idle" : String(state.statusKind || "idle"),
+      latestCleared: wasAvailableOrManual,
+      notifyManualCopy: false,
+      clearPendingManualCopy: pendingManualCopy
+    }
+  }
+
+  var nextTitle = safePlainText(res.latestTitle, 180)
+  var promoteManualCopy = pendingManualCopy && state.statusKind === "idle"
+  return {
+    apply: true,
+    items: items,
+    latestAvailable: true,
+    latestTitle: nextTitle,
+    statusKind: promoteManualCopy ? "manualCopy" : String(state.statusKind || "idle"),
+    latestCleared: false,
+    notifyManualCopy: promoteManualCopy,
+    clearPendingManualCopy: pendingManualCopy
+  }
+}

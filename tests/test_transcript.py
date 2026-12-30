@@ -436,7 +436,10 @@ class TestBackendActionsAndStorage(unittest.TestCase):
 
         # History disabled -> empty history, but 'latest' works for copy & export
         hist = transcript.handle_request({"action": "history"}, clipboard=cb, storage=self.storage)
-        self.assertEqual(hist, {"ok": True, "items": []})
+        self.assertEqual(
+            hist,
+            {"ok": True, "items": [], "latestAvailable": True, "latestTitle": "Demo Talk"},
+        )
 
         copy_res = transcript.handle_request({"action": "copy", "id": "latest"}, clipboard=cb, storage=self.storage)
         self.assertTrue(copy_res["ok"])
@@ -498,7 +501,10 @@ class TestBackendActionsAndStorage(unittest.TestCase):
         clear_res = transcript.handle_request({"action": "clear"}, clipboard=cb, storage=self.storage)
         self.assertEqual(clear_res, {"ok": True})
         hist3 = transcript.handle_request({"action": "history"}, clipboard=cb, storage=self.storage)
-        self.assertEqual(hist3, {"ok": True, "items": []})
+        self.assertEqual(
+            hist3,
+            {"ok": True, "items": [], "latestAvailable": False, "latestTitle": ""},
+        )
         with self.assertRaises(transcript.BackendError):
             transcript.handle_request({"action": "copy", "id": "latest"}, clipboard=cb, storage=self.storage)
 

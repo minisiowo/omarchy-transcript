@@ -60,6 +60,8 @@ Item {
 
   property bool _jobCanceled: false
   property bool _jobTimedOut: false
+  property bool _jobHadOverlappingMutation: false
+  property bool _pendingManualCopy: false
   property var _auxQueue: []
   property var _auxCurrent: null
   property bool _auxTimedOut: false
@@ -196,6 +198,8 @@ Item {
     successResetTimer.stop()
     root._jobCanceled = false
     root._jobTimedOut = false
+    root._jobHadOverlappingMutation = Logic.hasPendingHistoryMutation(root._auxCurrent, root._auxQueue)
+    root._pendingManualCopy = false
     root.activeAction = action
     root.activeUrl = url
     root.activeTrack = track
@@ -225,6 +229,8 @@ Item {
   function _finishJob(exitCode) {
     jobTimeoutTimer.stop()
     var action = root.activeAction
+    var hadOverlap = root._jobHadOverlappingMutation
+    root._jobHadOverlappingMutation = false
     root.activeAction = ""
     root.activeTrack = ""
 
@@ -247,26 +253,32 @@ Item {
 
     var res = Logic.parseJsonResponse(jobProcess.stdoutText)
     if (res.ok === true) {
-      root.latestAvailable = true
-      if (res.title) root.latestTitle = Logic.safePlainText(res.title, 180)
-      else root.latestTitle = ""
+      var plan = Logic.planJobCompletion(res, root.historyLimit, hadOverlap)
+      if (!plan.latestAvailable && (root.latestAvailable || root.latestTitle !== "")) {
+        root._resetLatestState()
+      }
+      root.latestAvailable = plan.latestAvailable
+      root.latestTitle = plan.latestTitle
+      root.statusKind = plan.statusKind
+      root.lastError = ""
 
-      if (res.copied === false) {
-        root.statusKind = "manualCopy"
-        root.lastError = ""
+      if (plan.notifyKind === "manualCopy") {
         root._notify(strings.t("notify.manualCopy.title"), strings.t("notify.manualCopy.body"), false)
-      } else {
-        root.statusKind = "success"
-        root.lastError = ""
+      } else if (plan.notifyKind === "copied") {
         root._notify(
           strings.t("notify.copied.title"),
-          root.latestTitle !== "" ? root.latestTitle : strings.t("notify.copied.body"),
+          plan.notifyTitle !== "" ? plan.notifyTitle : strings.t("notify.copied.body"),
           false
         )
+      }
+      if (plan.startSuccessTimer) {
         successResetTimer.restart()
       }
 
-      if (root.historyLimit > 0) root.refreshHistory()
+      root._pendingManualCopy = plan.deferManualCopy
+      if (plan.refreshHistory) {
+        root._refreshHistoryState(plan.reconcileLatest)
+      }
       return
     }
 
@@ -283,14 +295,25 @@ Item {
   // ---- Auxiliary backend actions (tracks, history, paste, copy, delete, clear, export)
 
   function refreshHistory() {
+    root._refreshHistoryState(false)
+  }
+
+  function _refreshHistoryState(reconcileLatest) {
     root._historyRevision += 1
+    var shouldReconcile = reconcileLatest === true
     if (root.historyLimit === 0) {
       root.historyItems = []
       root.historyLoading = false
-      return
+      if (!shouldReconcile) return
+    } else {
+      root.historyLoading = true
     }
-    root.historyLoading = true
-    root._enqueueAux(root._baseRequest("history"), 10000, root._historyRevision)
+    root._enqueueAux(
+      root._baseRequest("history"),
+      10000,
+      root._historyRevision,
+      shouldReconcile
+    )
   }
 
   function loadTracks(url) {
@@ -325,6 +348,7 @@ Item {
     var id = Logic.safePlainText(itemId, 128)
     if (id === "") return
     root._historyRevision += 1
+    if (root.activeAction !== "") root._jobHadOverlappingMutation = true
     var req = root._baseRequest("delete")
     req.id = id
     root._enqueueAux(req, 10000)
@@ -332,6 +356,7 @@ Item {
 
   function clearHistory() {
     root._historyRevision += 1
+    if (root.activeAction !== "") root._jobHadOverlappingMutation = true
     root._enqueueAux(root._baseRequest("clear"), 10000)
   }
 
@@ -382,19 +407,23 @@ Item {
   function _hasCurrentHistoryQueued() {
     for (var i = 0; i < root._auxQueue.length; i++) {
       var item = root._auxQueue[i]
-      if (item && item.req && item.req.action === "history" && item.historyRevision === root._historyRevision) {
+      if (
+        item && item.req && item.req.action === "history" &&
+        !Logic.shouldSkipQueuedHistory(item, root._historyRevision, root.historyLimit)
+      ) {
         return true
       }
     }
     return false
   }
 
-  function _enqueueAux(req, timeoutMs, historyRevision) {
+  function _enqueueAux(req, timeoutMs, historyRevision, reconcileLatest) {
     var queue = root._auxQueue.slice()
     queue.push({
       req: req,
       timeoutMs: timeoutMs || 10000,
-      historyRevision: historyRevision || 0
+      historyRevision: historyRevision || 0,
+      reconcileLatest: reconcileLatest === true
     })
     root._auxQueue = queue
     if (!auxProcess.running) root._pumpAux()
@@ -407,10 +436,7 @@ Item {
     var skippedHistory = false
     while (queue.length > 0) {
       var candidate = queue.shift()
-      if (
-        candidate && candidate.req && candidate.req.action === "history" &&
-        (root.historyLimit === 0 || candidate.historyRevision !== root._historyRevision)
-      ) {
+      if (Logic.shouldSkipQueuedHistory(candidate, root._historyRevision, root.historyLimit)) {
         skippedHistory = true
         continue
       }
@@ -464,12 +490,19 @@ Item {
 
     if (root._auxTimedOut) {
       root._auxTimedOut = false
+      if (action === "history" && current && current.historyRevision === root._historyRevision) {
+        root._pendingManualCopy = false
+      }
       if (action === "shortcutGet" || action === "shortcutSet") {
         root.shortcutFeedback = strings.t("error.timeout")
         root.shortcutFeedbackKind = "error"
       } else if (action !== "paste") {
         root.lastError = strings.t("error.timeout")
         root.statusKind = "error"
+      }
+      var timeoutFollowUp = Logic.shouldRefreshAfterAuxOutcome(action, false, true, root._pendingManualCopy)
+      if (timeoutFollowUp.refresh) {
+        root._refreshHistoryState(timeoutFollowUp.reconcileLatest)
       }
       Qt.callLater(root._pumpAux)
       return
@@ -478,13 +511,33 @@ Item {
     var res = Logic.parseJsonResponse(auxProcess.stdoutText)
 
     if (action === "history") {
-      if (
-        res.ok === true &&
-        root.historyLimit > 0 &&
-        current &&
-        current.historyRevision === root._historyRevision
-      ) {
-        root.historyItems = Logic.sanitizeHistoryItems(res.items)
+      var reconciled = Logic.reconcileHistoryResponse(
+        {
+          historyRevision: root._historyRevision,
+          historyLimit: root.historyLimit,
+          latestAvailable: root.latestAvailable,
+          latestTitle: root.latestTitle,
+          statusKind: root.statusKind,
+          pendingManualCopy: root._pendingManualCopy
+        },
+        current,
+        res
+      )
+      if (reconciled.clearPendingManualCopy) {
+        root._pendingManualCopy = false
+      }
+      if (reconciled.apply) {
+        root.historyItems = reconciled.items
+        root.latestAvailable = reconciled.latestAvailable
+        root.latestTitle = reconciled.latestTitle
+        root.statusKind = reconciled.statusKind
+        if (reconciled.latestCleared) {
+          root.latestCleared()
+        }
+        if (reconciled.notifyManualCopy) {
+          root.lastError = ""
+          root._notify(strings.t("notify.manualCopy.title"), strings.t("notify.manualCopy.body"), false)
+        }
       }
     } else if (action === "tracks") {
       if (res.ok === true) {
@@ -514,19 +567,32 @@ Item {
       if (res.ok === true) {
         if (res.latestRemoved === true) {
           root._resetLatestState()
+          if (!root._hasCurrentHistoryQueued()) {
+            root._pendingManualCopy = false
+          }
         }
-        root.refreshHistory()
       } else {
         root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
         root.statusKind = "error"
+      }
+      var deleteFollowUp = Logic.shouldRefreshAfterAuxOutcome(action, res.ok === true, false, root._pendingManualCopy)
+      if (deleteFollowUp.refresh) {
+        root._refreshHistoryState(deleteFollowUp.reconcileLatest)
       }
     } else if (action === "clear") {
       if (res.ok === true) {
         root.historyItems = []
         root._resetLatestState()
+        if (!root._hasCurrentHistoryQueued()) {
+          root._pendingManualCopy = false
+        }
       } else {
         root.lastError = Logic.safePlainText(res.error || auxProcess.stderrText || strings.t("error.backendMissing"), 240)
         root.statusKind = "error"
+      }
+      var clearFollowUp = Logic.shouldRefreshAfterAuxOutcome(action, res.ok === true, false, root._pendingManualCopy)
+      if (clearFollowUp.refresh) {
+        root._refreshHistoryState(clearFollowUp.reconcileLatest)
       }
     } else if (action === "export") {
       if (res.ok === true) {

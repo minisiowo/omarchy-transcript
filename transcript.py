@@ -2590,6 +2590,43 @@ def _perform_fetch_and_store(
     }
 
 
+def _read_latest_status(storage: Storage) -> tuple[bool, str]:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(storage.latest_path), flags)
+    except OSError:
+        return False, ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, ""
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_YTDLP_JSON_BYTES + 1)
+    except OSError:
+        return False, ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > MAX_YTDLP_JSON_BYTES:
+        return False, ""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, ""
+    if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
+        return False, ""
+    return True, sanitize_single_line(data.get("title"), "")
+
+
 def handle_request(
     request: Any,
     clipboard: Clipboard | None = None,
@@ -2615,7 +2652,15 @@ def handle_request(
 
     if action == "history":
         limit = validate_limit(request.get("limit"))
-        return {"ok": True, "items": storage.list_history(limit)}
+        with storage._history_lock(shared=True):
+            items = storage.list_history(limit)
+            latest_available, latest_title = _read_latest_status(storage)
+        return {
+            "ok": True,
+            "items": items,
+            "latestAvailable": latest_available,
+            "latestTitle": latest_title,
+        }
 
     if action == "copy":
         entry_id = validate_entry_id(request.get("id"))
